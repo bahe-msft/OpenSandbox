@@ -23,6 +23,10 @@ This file tracks AKS-specific changes carried by the `aks-dev` branch relative t
 
 - _No unreleased AKS-local changes._
 
+## aksdev/20261214
+
+- [#37](https://github.com/bahe-msft/OpenSandbox/pull/37) — Rebuild the `aksdev/20260812` Go images with upstream Go 1.27.5 to fix CVE-2026-111943, without changing component source or release defaults.
+
 ## aksdev/20260812
 
 - [#26](https://github.com/bahe-msft/OpenSandbox/pull/26) — Added typed egress credential plugins with a built-in rotating projected ServiceAccount token provider, request-scoped injection, and operator-controlled provider arguments.
