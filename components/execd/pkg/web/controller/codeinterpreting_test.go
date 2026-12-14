@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -34,12 +35,16 @@ import (
 )
 
 type fakeCodeRunner struct {
+	createContext          func(_ context.Context, _ *runtime.CreateContextRequest) (string, error)
 	execute                func(request *runtime.ExecuteCodeRequest) error
 	runInBashSession       func(_ context.Context, _ *runtime.ExecuteCodeRequest) error
 	validateBashSessionCwd func(_, _ string) error
 }
 
-func (f *fakeCodeRunner) CreateContext(_ context.Context, _ *runtime.CreateContextRequest) (string, error) {
+func (f *fakeCodeRunner) CreateContext(ctx context.Context, req *runtime.CreateContextRequest) (string, error) {
+	if f.createContext != nil {
+		return f.createContext(ctx, req)
+	}
 	return "", nil
 }
 
@@ -107,6 +112,43 @@ func (f *fakeCodeRunner) GetPTYSession(_ string) runtime.PTYSession         { re
 func (f *fakeCodeRunner) DeletePTYSession(_ string) error                   { return nil }
 func (f *fakeCodeRunner) GetPTYSessionStatus(_ string) (bool, int64, error) { return false, 0, nil }
 
+func TestCreateContextRejectsUnsupportedLanguage(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = &fakeCodeRunner{
+		createContext: func(_ context.Context, _ *runtime.CreateContextRequest) (string, error) {
+			return "", fmt.Errorf("%w: no kernel spec for %q", runtime.ErrUnsupportedLanguage, "ruby")
+		},
+	}
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	ctx, w := newTestContext(http.MethodPost, "/code/context", []byte(`{"language":"ruby"}`))
+	NewCodeInterpretingController(ctx).CreateContext()
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "unsupported language")
+}
+
+func TestCreateContextRejectsInvalidCwd(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = &fakeCodeRunner{
+		createContext: func(_ context.Context, _ *runtime.CreateContextRequest) (string, error) {
+			return "", fmt.Errorf("%w %q: not a directory", runtime.ErrInvalidContextCwd, "/etc/hosts")
+		},
+	}
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	ctx, w := newTestContext(http.MethodPost, "/code/context", []byte(`{"language":"python","cwd":"/etc/hosts"}`))
+	NewCodeInterpretingController(ctx).CreateContext()
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+}
+
 func TestBuildExecuteCodeRequestDefaultsToCommand(t *testing.T) {
 	ctrl := &CodeInterpretingController{}
 	req := model.RunCodeRequest{
@@ -155,6 +197,24 @@ func TestGetContext_NotFoundReturns404(t *testing.T) {
 
 	require.Equal(t, http.StatusNotFound, w.Code)
 
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeContextNotFound, resp.Code)
+	require.Equal(t, "context missing not found", resp.Message)
+}
+
+func TestRunCode_UnknownContextReturns404(t *testing.T) {
+	previous := codeRunner
+	// Jupyter counts as configured; nothing is sent to it, since the
+	// context lookup fails first.
+	codeRunner = runtime.NewController("http://127.0.0.1:1", "token")
+	t.Cleanup(func() { codeRunner = previous })
+
+	body := []byte(`{"context":{"id":"missing","language":"python"},"code":"1"}`)
+	ctx, w := newTestContext(http.MethodPost, "/code", body)
+	NewCodeInterpretingController(ctx).RunCode()
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	var resp model.ErrorResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeContextNotFound, resp.Code)
@@ -545,6 +605,32 @@ func TestRunErrorAfterReportedErrorIsNotRepeated(t *testing.T) {
 	require.Equal(t, "DBInitError", errorEvents[0].Error.EName)
 }
 
+func TestRunInSession_UnknownSessionReturns404(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = &fakeCodeRunner{
+		validateBashSessionCwd: func(_, _ string) error {
+			return runtime.ErrContextNotFound
+		},
+		runInBashSession: func(_ context.Context, _ *runtime.ExecuteCodeRequest) error {
+			return runtime.ErrContextNotFound
+		},
+	}
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	body := []byte(`{"command":"echo hi","timeout":0}`)
+	ctx, w := newTestContext(http.MethodPost, "/session/missing/run", body)
+	ctx.Params = append(ctx.Params, gin.Param{Key: "sessionId", Value: "missing"})
+	ctrl := NewCodeInterpretingController(ctx)
+
+	ctrl.RunInSession()
+
+	require.Equal(t, http.StatusNotFound, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeContextNotFound, resp.Code)
+	require.Contains(t, resp.Message, "missing")
+}
+
 func TestRunInSession_InvalidCwdReturns400(t *testing.T) {
 	previousRunner := codeRunner
 	codeRunner = &fakeCodeRunner{
@@ -566,4 +652,19 @@ func TestRunInSession_InvalidCwdReturns400(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 	require.Contains(t, resp.Message, "NOPE")
+}
+
+func TestListContextsRejectsNonKernelLanguage(t *testing.T) {
+	previousRunner := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previousRunner })
+
+	ctx, w := newTestContext(http.MethodGet, "/code/contexts?language=command", nil)
+	NewCodeInterpretingController(ctx).ListContexts()
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "command")
 }

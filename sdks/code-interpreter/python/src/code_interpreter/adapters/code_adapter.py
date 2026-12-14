@@ -25,6 +25,10 @@ import logging
 import time
 
 import httpx
+from opensandbox._httpx import build_async_redirect_client_options
+from opensandbox.adapters.converter.command_execution import (
+    infer_foreground_exit_code,
+)
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
@@ -103,6 +107,7 @@ class CodesAdapter(Codes):
         self._client = Client(
             base_url=base_url,
             timeout=timeout,
+            follow_redirects=self.connection_config.follow_redirects,
         )
 
         # Adapter clients must own their transports: aclose() closes them,
@@ -118,6 +123,7 @@ class CodesAdapter(Codes):
             headers=headers,
             timeout=timeout,
             transport=main_transport,
+            **build_async_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_async_httpx_client(self._httpx_client)
 
@@ -143,6 +149,7 @@ class CodesAdapter(Codes):
                 pool=None,
             ),
             transport=streaming_transport(sse_transport),
+            **build_async_redirect_client_options(self.connection_config, base_url),
         )
 
     async def _get_client(self):
@@ -342,14 +349,17 @@ class CodesAdapter(Codes):
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
-                        await dispatcher.dispatch(event_node)
                     except json.JSONDecodeError:
                         logger.debug(f"Failed to parse SSE line: {line}")
                         continue
                     except Exception as e:
-                        logger.error(f"Error processing event: {data}", exc_info=e)
+                        logger.error(f"Failed to decode SSE event: {data}", exc_info=e)
                         continue
+                    await dispatcher.dispatch(event_node)
 
+            # Same inference as commands.run and the other SDKs' code interpreters:
+            # 0 on completion, otherwise the error's exit code when it has one.
+            execution.exit_code = infer_foreground_exit_code(execution)
             return execution
 
         except Exception as e:

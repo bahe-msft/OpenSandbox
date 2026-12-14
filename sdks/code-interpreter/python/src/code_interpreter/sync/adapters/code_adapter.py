@@ -22,6 +22,10 @@ import logging
 import time
 
 import httpx
+from opensandbox._httpx import build_redirect_client_options
+from opensandbox.adapters.converter.command_execution import (
+    infer_foreground_exit_code,
+)
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
@@ -108,12 +112,17 @@ class CodesAdapterSync(CodesSync):
             main_transport = self.connection_config.new_owned_transport()
         else:
             main_transport = self.connection_config.transport
-        self._client = Client(base_url=base_url, timeout=timeout)
+        self._client = Client(
+            base_url=base_url,
+            timeout=timeout,
+            follow_redirects=self.connection_config.follow_redirects,
+        )
         self._httpx_client = httpx.Client(
             base_url=base_url,
             headers=headers,
             timeout=timeout,
             transport=main_transport,
+            **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_httpx_client(self._httpx_client)
 
@@ -135,6 +144,7 @@ class CodesAdapterSync(CodesSync):
                 connect=timeout_seconds, read=None, write=timeout_seconds, pool=None
             ),
             transport=streaming_transport(sse_transport),
+            **build_redirect_client_options(self.connection_config, base_url),
         )
 
     def _get_execd_url(self, path: str) -> str:
@@ -325,14 +335,17 @@ class CodesAdapterSync(CodesSync):
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
-                        dispatcher.dispatch(event_node)
                     except json.JSONDecodeError:
                         logger.debug(f"Failed to parse SSE line: {line}")
                         continue
                     except Exception as e:
-                        logger.error(f"Error processing event: {data}", exc_info=e)
+                        logger.error(f"Failed to decode SSE event: {data}", exc_info=e)
                         continue
+                    dispatcher.dispatch(event_node)
 
+            # Same inference as commands.run and the other SDKs' code interpreters:
+            # 0 on completion, otherwise the error's exit code when it has one.
+            execution.exit_code = infer_foreground_exit_code(execution)
             return execution
         except Exception as e:
             logger.error(f"Failed to run code (length: {len(code)})", exc_info=e)

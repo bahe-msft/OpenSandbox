@@ -15,9 +15,10 @@
 """
 Docker-backed snapshot runtime.
 
-This runtime performs ``docker commit`` inline and returns the final status to
-the caller so the server can persist terminal snapshot state in the request
-path.
+``create_snapshot`` blocks on ``docker commit`` and returns the final status in
+one call, so the snapshot service worker can persist terminal state from that
+single result. ``supports_synchronous_create`` is False: the snapshot row is
+persisted first and the commit runs in the service's background worker.
 """
 
 from __future__ import annotations
@@ -30,11 +31,12 @@ from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotState
+from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
     SnapshotRuntimeUnsupportedError,
+    reject_rootfs_only_mode,
 )
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,15 @@ class DockerSnapshotRuntime:
     def supports_create_snapshot(self) -> bool:
         return True
 
+    def supports_snapshot_source_state(
+        self,
+        sandbox_id: str,
+        state: str,
+        *,
+        namespace: str | None = None,
+    ) -> bool:
+        return state in {"Running", "Paused"}
+
     def supports_synchronous_create(self) -> bool:
         return False
 
@@ -129,8 +140,10 @@ class DockerSnapshotRuntime:
         sandbox_id: str,
         *,
         namespace: str | None = None,
+        mode: str | None = None,
     ) -> None:
         del namespace  # Docker snapshots are labeled by sandbox id only.
+        reject_rootfs_only_mode("Docker snapshot images are full-only", mode)
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
         except (RuntimeError, ReadTimeout, ConnectTimeout, TimeoutError) as exc:
@@ -151,7 +164,10 @@ class DockerSnapshotRuntime:
         sandbox_id: str,
         *,
         namespace: str | None = None,
+        mode: str | None = None,
+        create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
+        del mode  # rootfsOnly is rejected in preflight; Docker commits are full.
         return self._create_snapshot(snapshot_id, sandbox_id)
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
@@ -207,22 +223,6 @@ class DockerSnapshotRuntime:
                 state=SnapshotState.FAILED,
                 reason="snapshot_recovery_missing_image",
                 message="Snapshot creation was interrupted and no snapshot image was found.",
-            )
-        except DockerException as exc:
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                f"Unexpected error inspecting Docker snapshot image "
-                f"{image_ref} for snapshot {snapshot_id}: {exc}"
-            )
-            return SnapshotRuntimeStatus(
-                state=SnapshotState.FAILED,
-                reason="snapshot_recovery_inspect_failed",
-                message=f"Failed to inspect snapshot image {image_ref}: {exc}",
             )
 
         return SnapshotRuntimeStatus(

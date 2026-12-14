@@ -86,6 +86,20 @@ func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 	return cloned
 }
 
+// withTimeoutCap returns a client whose per-attempt timeout is at most d. The
+// copy shares the transport, so requests still use the same connection pool.
+func (c *Client) withTimeoutCap(d time.Duration) *Client {
+	if t := c.httpClient.Timeout; t > 0 && t <= d {
+		return c
+	}
+	capped := c.cloneWithBaseURL(c.baseURL)
+	httpClient := *c.httpClient
+	httpClient.Timeout = d
+	capped.httpClient = &httpClient
+	capped.timeout = &d
+	return capped
+}
+
 // streamHTTPClient returns a dedicated HTTP client for SSE streaming.
 //
 // Streaming differs from normal requests in two ways that make the shared
@@ -170,7 +184,9 @@ func WithTimeout(d time.Duration) Option {
 }
 
 // WithHeaders adds custom HTTP headers to all requests. These are applied
-// before the auth and content-type headers, so they cannot override those.
+// before the content-type and accept headers, so they cannot override those.
+// An entry matching the auth header name (case-insensitively) takes
+// precedence over the configured API key.
 func WithHeaders(headers map[string]string) Option {
 	return func(cl *Client) {
 		if cl.headers == nil {
@@ -180,6 +196,14 @@ func WithHeaders(headers map[string]string) Option {
 			cl.headers[k] = v
 		}
 	}
+}
+
+// hasHeaderName reports whether headers already carries a value for name,
+// matched case-insensitively via MIME canonicalization. A present-but-empty
+// value counts as present.
+func hasHeaderName(headers http.Header, name string) bool {
+	_, ok := headers[http.CanonicalHeaderKey(name)]
+	return ok
 }
 
 // WithAuthHeader overrides the default auth header name. Use this when the
@@ -303,7 +327,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body any, r
 // non-nil. It exists for callers that need server-reported response metadata
 // (e.g. the OPEN-SANDBOX-ORIGIN header) that is not part of the JSON body.
 func (c *Client) doRequestCapture(ctx context.Context, method, path string, body, result any, capture func(http.Header)) error {
-	return c.withRetryMethod(ctx, method, func() error {
+	return c.withRetryMethod(ctx, method, func(ctx context.Context) error {
 		var reused bool
 		err := c.doRequestOnce(ctx, method, path, body, result, &reused, capture)
 		if err != nil && reused && c.shouldRetryOnFreshConn(ctx, method, err) {
@@ -401,7 +425,9 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
-	if c.apiKey != "" {
+	// A caller-supplied auth header entry (any casing, including empty)
+	// takes precedence over the configured API key.
+	if c.apiKey != "" && !hasHeaderName(req.Header, c.authHeader) {
 		req.Header.Set(c.authHeader, c.apiKey)
 	}
 	if body != nil {
@@ -409,7 +435,7 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := doAttempt(c.httpClient, req)
 	if err != nil {
 		if sent.Load() {
 			err = &requestSentError{err: err}
@@ -453,7 +479,7 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 func (c *Client) doStreamRequest(ctx context.Context, method, path string, body any, handler EventHandler) error {
 	var resp *http.Response
 
-	connectErr := c.withWakeRetry(ctx, method, func() error {
+	connectErr := c.withWakeRetry(ctx, method, func(ctx context.Context) error {
 		var bodyReader io.Reader
 		if body != nil {
 			buf, err := json.Marshal(body)
@@ -472,7 +498,9 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 		for k, v := range c.headers {
 			req.Header.Set(k, v)
 		}
-		if c.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured API key.
+		if c.apiKey != "" && !hasHeaderName(req.Header, c.authHeader) {
 			req.Header.Set(c.authHeader, c.apiKey)
 		}
 		if body != nil {
@@ -483,7 +511,7 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 		// SSE uses a dedicated non-pooled, timeout-free client so long streams
 		// are not killed by the overall request timeout and are never carried
 		// over a stale pooled connection.
-		r, err := c.streamHTTPClient().Do(req)
+		r, err := doAttempt(c.streamHTTPClient(), req)
 		if err != nil {
 			return fmt.Errorf("opensandbox: do request: %w", err)
 		}
@@ -493,6 +521,7 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 			return handleError(r)
 		}
 
+		r.Body = keepAttemptBody(ctx, r.Body)
 		resp = r
 		return nil
 	})

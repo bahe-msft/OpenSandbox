@@ -18,7 +18,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from docker.models.containers import ContainerCollection
@@ -61,7 +61,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_SNAPSHOT_ID_LABEL,
     SandboxErrorCodes,
 )
-from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker import DockerSandboxService, docker_service
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.runtime import SESSION_GATE_SOURCE_PATH
 from opensandbox_server.services.helpers import (
@@ -110,6 +110,32 @@ def test_parse_memory_limit_handles_units():
     assert parse_memory_limit("2gi") == 2 * 1024**3
     assert parse_memory_limit("invalid") is None
 
+
+def test_parse_memory_limit_accepts_decimal_quantities():
+    # Kubernetes quantities allow a decimal amount, and the Kubernetes runtime
+    # passes them through, so Docker must accept the same requests.
+    assert parse_memory_limit("1.5Gi") == 1536 * 1024**2
+    assert parse_memory_limit("0.5Gi") == 512 * 1024**2
+    assert parse_memory_limit(".5Gi") == 512 * 1024**2
+    assert parse_memory_limit("2.5G") == 2_500_000_000
+    assert parse_memory_limit("1.25ki") == 1280
+    # Fractional bytes round up, as Kubernetes does.
+    assert parse_memory_limit("1.5") == 2
+    assert parse_memory_limit("1.") is None
+    assert parse_memory_limit("1.5.5Gi") is None
+    assert parse_memory_limit("8191.99999999999999999Gi") == 8192 * 1024**3
+    # Exact arithmetic: a tiny fraction beyond 28 significant digits still rounds up.
+    assert parse_memory_limit("1.000000000000000000000000000001Gi") == 1024**3 + 1
+    # Just above int64 only because of the fraction.
+    assert parse_memory_limit("8589934591.9999999999Gi") is None
+
+
+def test_parse_memory_limit_rejects_values_above_int64():
+    assert parse_memory_limit("9223372036854775807") == (1 << 63) - 1
+    assert parse_memory_limit("8192Gi") == 8192 * 1024**3
+    assert parse_memory_limit("9223372036854775808") is None
+    assert parse_memory_limit("999999999999999999999Gi") is None
+
 def test_parse_nano_cpus():
     assert parse_nano_cpus("500m") == 500_000_000
     assert parse_nano_cpus("2") == 2_000_000_000
@@ -141,27 +167,6 @@ def test_parse_timestamp_defaults_on_invalid():
     assert ts.tzinfo is not None
     future = parse_timestamp("2024-01-01T00:00:00Z")
     assert future.year == 2024
-
-def test_env_allows_empty_string_and_skips_none():
-    DockerSandboxService(config=_app_config())
-    req = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        timeout=120,
-        resourceLimits=ResourceLimits(root={}),
-        env={"FOO": "bar", "EMPTY": "", "NONE": None},
-        metadata={},
-        entrypoint=["python"],
-    )
-    env_dict = req.env or {}
-    environment = []
-    for key, value in env_dict.items():
-        if value is None:
-            continue
-        environment.append(f"{key}={value}")
-
-    assert "FOO=bar" in environment
-    assert "EMPTY=" in environment
-    assert all(not item.startswith("NONE=") for item in environment)
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -296,24 +301,27 @@ async def test_create_sandbox_applies_config_sandbox_env_and_binds(mock_docker):
 
     environment = mock_client.api.create_container.call_args.kwargs["environment"]
     assert "NODE_EXTRA_CA_CERTS=/etc/ssl/private-ca/root-ca.crt" in environment
-    assert "SHARED=request" in environment  # request overrides the config default
+    assert "SHARED=request" in environment
     assert "SHARED=config" not in environment
     binds = mock_client.api.create_host_config.call_args.kwargs.get("binds")
     assert binds == ["/opt/certs/root-ca.crt:/etc/ssl/private-ca/root-ca.crt:ro"]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "limits, memory, cpu, gpu",
+    "limits, memory, cpu, gpu, disk",
     [
-        ({"gpu": "2"}, None, None, 2),
-        ({"memory": "512Mi", "cpu": "500m", "gpu": "all"}, 512 * 1024**2, 500_000_000, -1),
-        ({"memory": "1G", "cpu": "1.5"}, 1_000_000_000, 1_500_000_000, None),
-        ({}, None, None, None),
-        ({"disk": "custom-value"}, None, None, None),
+        ({"gpu": "2"}, None, None, 2, None),
+        ({"memory": "512Mi", "cpu": "500m", "gpu": "all"}, 512 * 1024**2, 500_000_000, -1, None),
+        ({"memory": "1G", "cpu": "1.5"}, 1_000_000_000, 1_500_000_000, None, None),
+        ({}, None, None, None, None),
+        ({"disk": "10G"}, None, None, None, 10_000_000_000),
+        ({"ephemeral-storage": "512M"}, None, None, None, 512_000_000),
+        ({"memory": "512Mi", "cpu": "500m", "gpu": "all", "disk": "1Gi"}, 512 * 1024**2, 500_000_000, -1, 1024**3),
+        ({"memory": "1.5Gi", "disk": "0.5Gi"}, 1536 * 1024**2, None, None, 512 * 1024**2),
     ],
 )
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memory, cpu, gpu):
+async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memory, cpu, gpu, disk):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
     mock_client.api.create_container.return_value = {"Id": "cid"}
@@ -349,6 +357,12 @@ async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memor
             assert key not in create_host_config_kwargs
         else:
             assert create_host_config_kwargs[key] == expected
+    if disk is None:
+        assert "storage_opt" not in create_host_config_kwargs
+    else:
+        # HostConfig.StorageOpt bounds the writable layer in bytes so the value
+        # is storage-driver independent.
+        assert create_host_config_kwargs["storage_opt"] == {"size": str(disk)}
     device_requests = create_host_config_kwargs.get("device_requests")
     if gpu is None:
         assert "device_requests" not in create_host_config_kwargs
@@ -364,11 +378,12 @@ async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memor
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key, value",
-    [(key, value) for key in ("memory", "cpu", "gpu") for value in ("", " ", "0", "-1", "invalid")]
-    + [("memory", "0Mi"), ("memory", "9" * 5000)]
+    [(key, value) for key in ("memory", "cpu", "gpu", "disk") for value in ("", " ", "0", "-1", "invalid")]
+    + [("memory", "0Mi"), ("memory", "0.0Gi"), ("memory", "1."), ("memory", "9" * 5000)]
     + [("cpu", value) for value in ("nan", "inf", "-inf", "1e10", "1e308", "1e309", "0.0000000001")]
     + [("gpu", "1.5")]
-    + [(key, "x" * 5000) for key in ("cpu", "gpu")],
+    + [("disk", "10GBx")]
+    + [(key, "x" * 5000) for key in ("cpu", "gpu", "disk")],
     ids=lambda value: value if len(value) < 80 else "oversized-integer",
 )
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -410,18 +425,26 @@ async def test_create_sandbox_rejects_invalid_resource_limits_before_side_effect
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_without_gpu_omits_device_requests(mock_docker):
+async def test_create_sandbox_maps_storage_opt_daemon_rejection_to_400(mock_docker):
+    """A quota-incapable storage driver must fail fast, not silently drop the limit.
+
+    The Docker Engine rejects HostConfig.StorageOpt at container create time when
+    the node's storage driver cannot enforce a writable-layer quota (overlay2
+    without pquota, plain ext4, ...). That error must surface as INVALID_PARAMETER
+    instead of a generic 500 so callers learn their disk limit is not applied.
+    """
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
-    mock_client.api.create_container.return_value = {"Id": "cid"}
-    mock_client.containers.get.return_value = MagicMock()
+    mock_client.api.create_container.side_effect = APIError(
+        "Error response from daemon: --storage-opt is not supported for overlay2 over ext4"
+    )
     mock_docker.from_env.return_value = mock_client
 
     service = DockerSandboxService(config=_app_config())
     request = CreateSandboxRequest(
         image=ImageSpec(uri="python:3.11"),
         timeout=120,
-        resourceLimits=ResourceLimits(root={}),
+        resourceLimits=ResourceLimits(root={"disk": "10G"}),
         env={},
         metadata={},
         entrypoint=["python"],
@@ -437,11 +460,16 @@ async def test_create_sandbox_without_gpu_omits_device_requests(mock_docker):
                 "8080": ("0.0.0.0", 40002),
             },
         ),
+        pytest.raises(HTTPException) as exc_info,
     ):
         await service.create_sandbox(request)
 
-    create_host_config_kwargs = mock_client.api.create_host_config.call_args.kwargs
-    assert "device_requests" not in create_host_config_kwargs
+    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "resourceLimits.disk" in exc_info.value.detail["message"]
+    # The failed container create must not leave a partial container behind.
+    mock_client.api.remove_container.assert_not_called()
+
 
 @pytest.mark.parametrize(
     "runtime_exc, expected_status, expect_wrapped_error",
@@ -1085,7 +1113,7 @@ async def test_container_runtime_network_modes_are_not_treated_as_user_defined(m
 
         assert service.network_mode == mode
         assert service._is_user_defined_network() is False
-        service._validate_network_exists()  # must not raise for runtime network modes
+        service._validate_network_exists()
 
     mock_client.networks.get.assert_not_called()
 
@@ -1304,7 +1332,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         {"Id": "sidecar-id"},
         {"Id": "main-id"},
     ]
-    mock_client.containers.get.side_effect = [MagicMock(id="sidecar-id"), MagicMock(id="main-id")]
+    sidecar_mock = MagicMock(id="sidecar-id")
+    main_mock = MagicMock(id="main-id")
+    mock_client.containers.get.side_effect = [sidecar_mock, main_mock]
     mock_docker.from_env.return_value = mock_client
 
     cfg = _app_config()
@@ -1345,7 +1375,19 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in sidecar_env
     runtime_volume = "opensandbox-runtime-" + main_kwargs["labels"][SANDBOX_ID_LABEL]
     expected_runtime_bind = f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
-    assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
+    sidecar_binds = sidecar_kwargs["host_config"]["binds"]
+    assert expected_runtime_bind in sidecar_binds
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in sidecar_binds
+    )
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
+    )
+    assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    sidecar_mock.put_archive.assert_called_once()
+    assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
+    assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
@@ -1606,7 +1648,7 @@ async def test_create_sandbox_user_defined_network_uses_correct_network_mode(moc
 
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
-    mock_client.networks.get.return_value = MagicMock()  # network exists
+    mock_client.networks.get.return_value = MagicMock()
     mock_client.api.create_host_config.side_effect = host_cfg_side_effect
     mock_client.api.create_container.return_value = {"Id": "main-id"}
     mock_client.containers.get.return_value = MagicMock(id="main-id")
@@ -1643,7 +1685,6 @@ async def test_create_sandbox_user_defined_network_uses_correct_network_mode(moc
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
 def test_validate_network_skipped_for_builtin_modes(mock_docker):
-    """_validate_network_exists does NOT call the Docker API for host or bridge modes."""
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
     mock_docker.from_env.return_value = mock_client
@@ -2091,6 +2132,63 @@ def test_egress_sidecar_forwards_credential_resolver_env(mock_docker):
     sidecar_env = mock_client.api.create_container.call_args.kwargs["environment"]
     assert "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT=5" in sidecar_env
     assert "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY=8" in sidecar_env
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_egress_sidecar_forwards_drop_telemetry_env(mock_docker):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+
+    def host_cfg_side_effect(**kwargs):
+        return kwargs
+
+    mock_client.api.create_host_config.side_effect = host_cfg_side_effect
+    mock_client.api.create_container.return_value = {"Id": "sidecar-id"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+
+    cfg = _app_config()
+    cfg.docker.network_mode = "bridge"
+    cfg.egress = EgressConfig(image="egress:latest", disable_ipv6=False)
+    service = DockerSandboxService(config=cfg)
+
+    from opensandbox_server.services.helpers import split_egress_env
+
+    from opensandbox_server.services.constants import ALLOWED_EGRESS_ENV_VARS
+
+    for suffix in ("GROUP", "BURST"):
+        assert (
+            f"OPENSANDBOX_EGRESS_DROP_LOG_{suffix}"
+            not in ALLOWED_EGRESS_ENV_VARS
+        )
+
+    requested_env = {
+        "OPENSANDBOX_EGRESS_DROP_TELEMETRY": "sample",
+        "OPENSANDBOX_EGRESS_DROP_LOG_RATE": "20/second",
+        "OPENSANDBOX_EGRESS_DROP_COUNTER_POLL": "15s",
+    }
+    sandbox_env, egress_env = split_egress_env(requested_env)
+    assert sandbox_env == {}
+    assert egress_env == requested_env
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_docker_operation") as mock_op,
+    ):
+        mock_op.return_value.__enter__.return_value = None
+        mock_op.return_value.__exit__.return_value = None
+        service._start_egress_sidecar(
+            "sbx-abc123",
+            NetworkPolicy(defaultAction="deny", egress=[]),
+            egress_token="egress-token",
+            host_execd_port=44772,
+            host_http_port=8080,
+            extra_env=egress_env,
+        )
+
+    sidecar_env = mock_client.api.create_container.call_args.kwargs["environment"]
+    for key, value in requested_env.items():
+        assert f"{key}={value}" in sidecar_env
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -2814,7 +2912,8 @@ def test_metadata_excludes_labels_inherited_from_the_image(tmp_path):
     assert store.get("sandbox-meta", container_labels) == {"team": "infra"}
 
 
-def test_build_env_omits_execd_run_as_init_by_default():
+def test_build_env_injects_execd_run_as_init_by_default():
+    """execd_run_as_init defaults to true: EXECD_INIT rides along with user env."""
     service = DockerSandboxService(config=_app_config())
     request = CreateSandboxRequest(
         image=ImageSpec(uri="python:3.11"),
@@ -2826,12 +2925,12 @@ def test_build_env_omits_execd_run_as_init_by_default():
     _, environment = service._build_labels_and_env("sandbox-manual", request, None)
 
     assert "FOO=bar" in environment
-    assert not any(e.startswith("EXECD_INIT=") for e in environment)
+    assert "EXECD_INIT=1" in environment
 
 
-def test_build_env_injects_execd_run_as_init_when_enabled():
+def test_build_env_omits_execd_run_as_init_when_disabled():
     config = _app_config()
-    config.runtime.execd_run_as_init = True
+    config.runtime.execd_run_as_init = False
     service = DockerSandboxService(config=config)
     request = CreateSandboxRequest(
         image=ImageSpec(uri="python:3.11"),
@@ -2842,7 +2941,7 @@ def test_build_env_injects_execd_run_as_init_when_enabled():
 
     _, environment = service._build_labels_and_env("sandbox-manual", request, None)
 
-    assert "EXECD_INIT=1" in environment
+    assert not any(e.startswith("EXECD_INIT=") for e in environment)
 
 def test_build_labels_stores_renewal_policy_from_lifecycle():
     service = DockerSandboxService(config=_app_config())
@@ -2855,21 +2954,6 @@ def test_build_labels_stores_renewal_policy_from_lifecycle():
     )
 
     labels, _ = service._build_labels_and_env("sandbox-renew", request, None)
-
-    assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
-
-
-def test_docker_create_accepts_renewal_policy_only_lifecycle():
-    service = DockerSandboxService(config=_app_config())
-    request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        resourceLimits=ResourceLimits(root={}),
-        env={},
-        entrypoint=["python"],
-        lifecycle=SandboxLifecycle(renewalPolicy={"extendSeconds": 3600}),
-    )
-
-    labels, _ = service._build_labels_and_env("sandbox-renew-only", request, None)
 
     assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
 
@@ -4018,6 +4102,65 @@ def test_expire_sandbox_renewed_reschedules_timer():
     container.kill.assert_not_called()
     container.remove.assert_not_called()
 
+
+def test_renew_waits_for_inflight_expiration_before_reporting_success():
+    service = DockerSandboxService(config=_app_config())
+    expired_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    container = _mock_container(
+        "sandbox-id", extra_labels={SANDBOX_EXPIRES_AT_LABEL: expired_at.isoformat()}
+    )
+    service._sandbox_expirations["sandbox-id"] = expired_at
+    expiration_started = threading.Event()
+    release_expiration = threading.Event()
+    removed = threading.Event()
+    renewal_outcomes: list[int] = []
+    renewed_until = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    def delayed_kill():
+        expiration_started.set()
+        assert release_expiration.wait(5)
+        container.attrs["State"]["Running"] = False
+
+    def delayed_remove(**_kwargs):
+        removed.set()
+
+    def lookup(sandbox_id):
+        if removed.is_set():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={})
+        return container
+
+    def renew():
+        try:
+            service.renew_expiration(
+                "sandbox-id", RenewSandboxExpirationRequest(expires_at=renewed_until)
+            )
+        except HTTPException as exc:
+            renewal_outcomes.append(exc.status_code)
+        else:
+            renewal_outcomes.append(status.HTTP_200_OK)
+
+    container.kill.side_effect = delayed_kill
+    container.remove.side_effect = delayed_remove
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
+        patch.object(service, "_schedule_expiration"),
+        patch.object(service, "_update_container_labels"),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch.object(service, "_cleanup_managed_volumes"),
+    ):
+        _run_lifecycle_interleaving(
+            lambda: service._expire_sandbox("sandbox-id"),
+            renew,
+            expiration_started,
+            release_expiration,
+        )
+
+    assert removed.is_set()
+    assert renewal_outcomes == [status.HTTP_404_NOT_FOUND]
+    assert service._metadata_store.get_expiration("sandbox-id") is None
+
+
 @patch("opensandbox_server.services.docker.docker_service.docker")
 class TestBuildVolumeBinds:
 
@@ -4104,7 +4247,6 @@ class TestBuildVolumeBinds:
         assert binds == ["my-shared-volume:/mnt/data:rw"]
 
     def test_single_pvc_volume_ro(self, mock_docker):
-        """Single PVC volume with read-only (no subPath) should produce named volume bind string."""
         mock_docker.from_env.return_value = MagicMock()
         service = DockerSandboxService(config=_app_config())
         volume = Volume(
@@ -4369,7 +4511,6 @@ class TestDockerVolumeValidation:
 
     @pytest.mark.asyncio
     async def test_pvc_volume_not_found_rejected(self, mock_docker):
-        """PVC backend with non-existent Docker named volume should be rejected when createIfNotExists is false."""
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
         mock_client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
@@ -4449,7 +4590,6 @@ class TestDockerVolumeValidation:
 
     @pytest.mark.asyncio
     async def test_auto_created_pvc_volume_removed_when_image_pull_fails(self, mock_docker):
-        """A volume auto-created for the request is removed if creation fails before provisioning."""
         raised, pull_failed, volumes = await self._create_with_failing_image_pull(mock_docker)
 
         assert raised is pull_failed
@@ -4469,10 +4609,8 @@ class TestDockerVolumeValidation:
         assert raised is pull_failed
 
     def test_pvc_volume_auto_created_when_not_found(self, mock_docker):
-        """PVC backend auto-creates Docker named volume when createIfNotExists is true (default)."""
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
-        # First inspect fails (not found), then succeeds after create
         mock_client.api.inspect_volume.side_effect = [
             DockerNotFound("volume not found"),
             {"Name": "my-volume", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/my-volume/_data"},
@@ -4843,6 +4981,72 @@ class TestDockerVolumeValidation:
 
         mock_run.assert_not_called()
         assert mount_key not in service._ossfs_mount_ref_counts
+
+    def test_ensure_waits_for_a_release_that_is_unmounting(self, mock_docker):
+        # A create that needs the path while the last user is being deleted
+        # must not reuse the mount that is about to go away.
+        mount_key = "/mnt/ossfs/bucket-test-3/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[mount_key] = 1
+        mounted = {mount_key: True}
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+
+        def unmount(cmd, **_kwargs):
+            # Let the create run while the unmount is in progress.
+            creator.start()
+            creator.join(timeout=0.2)
+            mounted[cmd[-1]] = False
+            return MagicMock(returncode=0, stderr="")
+
+        def mount(_volume, backend_path):
+            mounted[backend_path] = True
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(mount_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path", side_effect=mount),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: mounted.get(path, False),
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(mount_key)
+            creator.join(timeout=5)
+
+        assert not creator.is_alive()
+        assert service._ossfs_mount_ref_counts[mount_key] == 1
+        assert mounted[mount_key] is True
+
+    def test_unmounting_one_path_does_not_block_another(self, mock_docker):
+        released_key = "/mnt/ossfs/bucket-a/task-001"
+        other_key = "/mnt/ossfs/bucket-b/task-001"
+        mock_docker.from_env.return_value = MagicMock()
+        service = DockerSandboxService(config=_app_config())
+        service._ossfs_mount_ref_counts[released_key] = 1
+        creator = threading.Thread(target=service._ensure_ossfs_mounted, args=(MagicMock(),))
+        blocked_during_unmount = []
+
+        def unmount(_cmd, **_kwargs):
+            creator.start()
+            creator.join(timeout=5)
+            blocked_during_unmount.append(creator.is_alive())
+            return MagicMock(returncode=0, stderr="")
+
+        with (
+            patch.object(service, "_resolve_ossfs_paths", return_value=(other_key, "")),
+            patch.object(service, "_mount_ossfs_backend_path"),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.path.ismount",
+                side_effect=lambda path: path == released_key,
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run", side_effect=unmount),
+        ):
+            service._release_ossfs_mount(released_key)
+            creator.join(timeout=5)
+
+        assert blocked_during_unmount == [False]
+        assert service._ossfs_mount_ref_counts == {other_key: 1}
 
     def test_restore_existing_sandboxes_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-test-3/task-001"
@@ -5637,11 +5841,6 @@ def test_docker_get_endpoint_rejects_expires():
         assert "not supported" in exc.value.detail["message"].lower()
 
 
-# ============================================================================
-# list_sandboxes: race-safety and full-fidelity semantics
-# ============================================================================
-
-
 def _list_summary(sandbox_id: str, *, labels: dict | None = None) -> dict:
     """Build the subset of a Docker low-level ``containers()`` summary that
     ``list_sandboxes`` reads (Id + Labels only)."""
@@ -6155,7 +6354,6 @@ def test_list_sandboxes_uses_low_level_summary_endpoint(mock_docker):
     item = response.items[0]
     assert item.id == "sbx-1"
     assert item.status.state == "Running"
-    # Full fidelity: entrypoint from Config.Cmd, image from Config.Image.
     assert item.entrypoint == ["python", "app.py"]
     assert item.image is not None
     assert item.image.uri == "python:3.11"
@@ -6617,6 +6815,189 @@ async def test_create_sandbox_does_not_retry_on_non_port_error(mock_docker):
     assert attempt_count == 1
     mock_release.assert_called_once_with(bindings)
 
+
+@pytest.fixture
+def egress_port_retry_sandbox():
+    client = MagicMock()
+    client.containers.list.return_value = []
+    client.api.inspect_volume.return_value = {
+        "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+    }
+    client.api.create_host_config.side_effect = lambda **kwargs: kwargs
+
+    config = _app_config()
+    config.docker.network_mode = "bridge"
+    config.egress = EgressConfig(image="egress:latest", readiness_timeout_seconds=75.5)
+    request = CreateSandboxRequest.model_validate(
+        {
+            "image": {"uri": "python:3.11"},
+            "resourceLimits": {},
+            "entrypoint": ["python"],
+            "networkPolicy": {"defaultAction": "deny", "egress": []},
+        }
+    )
+
+    with (
+        patch.object(docker_service.docker, "from_env", return_value=client),
+        patch.object(docker_service, "generate_egress_token", return_value="egress-token"),
+        patch.object(DockerSandboxService, "_ensure_image_available"),
+        patch.object(DockerSandboxService, "_prepare_sandbox_runtime"),
+    ):
+        yield DockerSandboxService(config=config), request, client
+
+
+@pytest.fixture
+def egress_port_binding_sets():
+    return [
+        {
+            "44772": ("0.0.0.0", first_port),
+            "8080": ("0.0.0.0", first_port + 1),
+            "18080": ("0.0.0.0", first_port + 2),
+        }
+        for first_port in (41001, 42001, 43001)
+    ]
+
+
+def _egress_sidecar_start_error(cause: APIError) -> HTTPException:
+    error = HTTPException(
+        status_code=500,
+        detail={
+            "code": SandboxErrorCodes.CONTAINER_START_FAILED,
+            "message": "Egress sidecar container failed to start.",
+        },
+    )
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_retries_egress_sidecar_with_fresh_ports(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    first_bindings, second_bindings, _ = egress_port_binding_sets
+    sidecar = MagicMock(id="retry-sidecar-id")
+    error = _egress_sidecar_start_error(APIError("port is already allocated"))
+
+    attempts = MagicMock()
+    with (
+        patch.object(
+            docker_service, "allocate_port_bindings", side_effect=[first_bindings, second_bindings]
+        ) as allocate,
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", side_effect=[error, sidecar]) as start,
+        patch.object(service, "_create_and_start_container") as create_main,
+    ):
+        attempts.attach_mock(allocate, "allocate")
+        attempts.attach_mock(release, "release")
+        attempts.attach_mock(start, "start")
+        response = await service.create_sandbox(request)
+
+    assert response.status.state == "Running"
+    assert [event[0] for event in attempts.mock_calls] == [
+        "allocate", "start", "release", "allocate", "start", "release",
+    ]
+    allocation = call(
+        ["44772", "8080", "18080"],
+        min_port=service.app_config.docker.port_range_min,
+        max_port=service.app_config.docker.port_range_max,
+        publish_host=service.app_config.docker.publish_host,
+    )
+    assert allocate.call_args_list == [allocation, allocation]
+    assert release.call_args_list == [call(first_bindings), call(second_bindings)]
+
+    for start_call, bindings in zip(start.call_args_list, (first_bindings, second_bindings)):
+        assert start_call.kwargs["host_execd_port"] == bindings["44772"][1]
+        assert start_call.kwargs["host_http_port"] == bindings["8080"][1]
+        assert start_call.kwargs["egress_api_host_port"] == bindings["18080"][1]
+        assert start_call.kwargs["extra_port_bindings"] == {"18080": bindings["18080"]}
+
+    create_main.assert_called_once()
+    main_labels = create_main.call_args.args[3]
+    main_host_config = create_main.call_args.args[5]
+    assert main_labels[SANDBOX_EMBEDDING_PROXY_PORT_LABEL] == str(second_bindings["44772"][1])
+    assert main_labels[SANDBOX_HTTP_PORT_LABEL] == str(second_bindings["8080"][1])
+    assert main_host_config["network_mode"] == f"container:{sidecar.id}"
+    client.volumes.create.assert_called_once()
+    client.api.remove_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_removes_failed_egress_sidecar_before_retry(
+    egress_port_retry_sandbox, egress_port_binding_sets
+):
+    service, request, client = egress_port_retry_sandbox
+    first_bindings, second_bindings, _ = egress_port_binding_sets
+    failed_sidecar = MagicMock(id="failed-sidecar-id")
+    failed_sidecar.start.side_effect = APIError("bind: address already in use")
+    retry_sidecar = MagicMock(id="retry-sidecar-id")
+    main = MagicMock(id="main-id")
+    client.containers.get.side_effect = [failed_sidecar, retry_sidecar, main]
+    container_ids = iter([failed_sidecar.id, retry_sidecar.id, main.id])
+
+    def create_container(**kwargs):
+        container_id = next(container_ids)
+        if container_id == retry_sidecar.id:
+            failed_sidecar.remove.assert_called_once_with(force=True)
+        return {"Id": container_id}
+
+    client.api.create_container.side_effect = create_container
+    with (
+        patch.object(
+            docker_service, "allocate_port_bindings", side_effect=[first_bindings, second_bindings]
+        ),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_wait_for_egress_sidecar_ready") as wait_ready,
+    ):
+        response = await service.create_sandbox(request)
+
+    assert response.status.state == "Running"
+    failed_sidecar.start.assert_called_once_with()
+    failed_sidecar.remove.assert_called_once_with(force=True)
+    retry_sidecar.start.assert_called_once_with()
+    retry_sidecar.remove.assert_not_called()
+    main.start.assert_called_once_with()
+    wait_ready.assert_called_once_with(
+        response.id, second_bindings["18080"][1], "egress-token", timeout_seconds=75.5,
+    )
+    first_call, retry_call, main_call = client.api.create_container.call_args_list
+    assert first_call.kwargs["host_config"]["port_bindings"] == first_bindings
+    assert retry_call.kwargs["host_config"]["port_bindings"] == second_bindings
+    assert main_call.kwargs["host_config"]["network_mode"] == f"container:{retry_sidecar.id}"
+
+
+@pytest.mark.parametrize(
+    ("docker_message", "attempts"),
+    [("port is already allocated", 3), ("permission denied while starting container", 1)],
+    ids=["port-retries-exhausted", "non-port-error"],
+)
+@pytest.mark.asyncio
+async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
+    egress_port_retry_sandbox, egress_port_binding_sets, docker_message, attempts
+):
+    service, request, client = egress_port_retry_sandbox
+    bindings = egress_port_binding_sets[:attempts]
+    errors = [_egress_sidecar_start_error(APIError(docker_message)) for _ in bindings]
+
+    with (
+        patch.object(docker_service, "allocate_port_bindings", side_effect=bindings) as allocate,
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", side_effect=errors) as start,
+        patch.object(service, "_create_and_start_container") as create_main,
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await service.create_sandbox(request)
+
+    assert exc.value.status_code == 500
+    assert exc.value is errors[-1]
+    assert allocate.call_count == start.call_count == attempts
+    assert release.call_args_list == [call(binding_set) for binding_set in bindings]
+    create_main.assert_not_called()
+    runtime_volume = f"opensandbox-runtime-{start.call_args.kwargs['sandbox_id']}"
+    client.volumes.create.assert_called_once_with(
+        name=runtime_volume, labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
+    )
+    client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

@@ -28,7 +28,10 @@ import com.alibaba.opensandbox.sandbox.api.infrastructure.Serializer
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ServerError
 import com.alibaba.opensandbox.sandbox.api.infrastructure.ServerException
 import com.alibaba.opensandbox.sandbox.api.infrastructure.Success
+import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
+import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxResponse
 import com.alibaba.opensandbox.sandbox.api.models.Endpoint
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
@@ -65,10 +68,15 @@ import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.Templat
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.TemplateModelConverter.toPagedTemplateInfos
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.TemplateModelConverter.toTemplateInfo
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.decodeResponseBody
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.responseDecodeFailure
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxApiException
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -209,13 +217,74 @@ internal class SandboxesAdapter(
                     resourceRequests = resourceRequests,
                     lifecycle = lifecycle,
                 )
-            val apiResponse = api.sandboxesPost(createRequest)
+            val isPoolOnly = spec == null && snapshotId.isNullOrBlank() && !extensions["poolRef"].isNullOrBlank()
+            val apiResponse =
+                if (isPoolOnly || (snapshotId != null && (entrypoint == null || createRequest.resourceLimits == null))) {
+                    postCreateSandbox(
+                        createRequest = createRequest,
+                        omitNullWorkloadFields = isPoolOnly,
+                        tolerateMissingEntrypoint = isPoolOnly && entrypoint == null,
+                    )
+                } else {
+                    api.sandboxesPost(createRequest)
+                }
             val response = apiResponse.toSandboxCreateResponse()
 
             logger.info("Successfully created sandbox: {}", response.id)
             response
         } catch (e: Exception) {
             throw e.toSandboxException()
+        }
+    }
+
+    private fun postCreateSandbox(
+        createRequest: CreateSandboxRequest,
+        omitNullWorkloadFields: Boolean,
+        tolerateMissingEntrypoint: Boolean,
+    ): CreateSandboxResponse {
+        // The generated client encodes optional defaults as JSON null. Preserve all
+        // other fields (including a null timeout for manual cleanup).
+        val json = Serializer.kotlinxSerializationJson
+        val encoded = json.encodeToJsonElement(CreateSandboxRequest.serializer(), createRequest).jsonObject.toMutableMap()
+        if (createRequest.entrypoint == null) {
+            encoded.remove("entrypoint")
+        }
+        if (createRequest.resourceLimits == null) {
+            encoded.remove("resourceLimits")
+        }
+        if (omitNullWorkloadFields) {
+            for (key in listOf("image", "snapshotId", "templateId", "resourceLimits")) {
+                if (encoded[key] is JsonNull) {
+                    encoded.remove(key)
+                }
+            }
+        }
+        val body = JsonObject(encoded).toString().toRequestBody("application/json".toMediaType())
+        val url = provider.config.getBaseUrl().toHttpUrl().newBuilder().addPathSegment("sandboxes").build()
+        val request = Request.Builder().url(url).post(body).header("Accept", "application/json").build()
+        provider.authenticatedClient.newCall(request).execute().use { response ->
+            val responseBody = response.body?.string().orEmpty()
+            if (response.isSuccessful) {
+                if (!tolerateMissingEntrypoint) {
+                    val operation = if (omitNullWorkloadFields) "create sandbox" else "restore sandbox"
+                    return json.decodeResponseBody(CreateSandboxResponse.serializer(), responseBody, operation)
+                }
+                return try {
+                    val element = json.parseToJsonElement(responseBody).jsonObject.toMutableMap()
+                    val existingEntrypoint = element["entrypoint"]
+                    if (existingEntrypoint == null || existingEntrypoint is JsonNull) {
+                        element["entrypoint"] = JsonArray(emptyList())
+                    }
+                    json.decodeFromJsonElement(CreateSandboxResponse.serializer(), JsonObject(element))
+                } catch (e: Exception) {
+                    throw responseDecodeFailure("create sandbox", responseBody, e)
+                } catch (e: LinkageError) {
+                    throw responseDecodeFailure("create sandbox", responseBody, e)
+                }
+            }
+            throw response.toSandboxApiException(responseBody) { statusCode, message ->
+                "Failed to create sandbox. Status code: $statusCode, Body: $message"
+            }
         }
     }
 
@@ -291,17 +360,47 @@ internal class SandboxesAdapter(
     override fun createSnapshot(
         sandboxId: String,
         name: String?,
+    ): SnapshotInfo = createSnapshot(sandboxId, name, null)
+
+    override fun createSnapshot(
+        sandboxId: String,
+        name: String?,
+        mode: String?,
     ): SnapshotInfo {
+        val body = createSnapshotRequestBody(name, mode)
         return try {
-            snapshotApi.sandboxesSandboxIdSnapshotsPost(
-                sandboxId,
-                name?.let { com.alibaba.opensandbox.sandbox.api.models.CreateSnapshotRequest(name = it) },
-            )
+            snapshotApi.sandboxesSandboxIdSnapshotsPost(sandboxId, body)
                 .toSnapshotInfo()
         } catch (e: Exception) {
             throw e.toSandboxException()
         }
     }
+
+    /**
+     * Builds the create-snapshot request body, or null when there is nothing to send.
+     *
+     * An unset mode passes an explicit null so the generated enum default (`full`)
+     * never reaches the wire: servers that predate the mode field must not see it.
+     */
+    private fun createSnapshotRequestBody(
+        name: String?,
+        mode: String?,
+    ): com.alibaba.opensandbox.sandbox.api.models.CreateSnapshotRequest? =
+        when {
+            name == null && mode == null -> null
+            mode == null -> com.alibaba.opensandbox.sandbox.api.models.CreateSnapshotRequest(name = name, mode = null)
+            else ->
+                com.alibaba.opensandbox.sandbox.api.models.CreateSnapshotRequest(
+                    name = name,
+                    mode =
+                        com.alibaba.opensandbox.sandbox.api.models.CreateSnapshotRequest.Mode.entries
+                            .firstOrNull { candidate -> candidate.value == mode }
+                            ?: throw InvalidArgumentException(
+                                "Unknown snapshot mode: $mode. " +
+                                    "Use SnapshotMode.FULL or SnapshotMode.ROOTFS_ONLY.",
+                            ),
+                )
+        }
 
     override fun getSnapshot(snapshotId: String): SnapshotInfo {
         return try {

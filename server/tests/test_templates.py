@@ -1,3 +1,6 @@
+# pyright: reportAttributeAccessIssue=false
+# protobuf-generated modules expose dynamic attributes.
+
 # Copyright 2026 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,12 +19,16 @@
 template-based sandbox creation."""
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from kubernetes.client import ApiException, CustomObjectsApi, V1APIResource, V1APIResourceList
+from kubernetes.client import (
+    ApiException, Configuration, CustomObjectsApi, V1APIResource, V1APIResourceList,
+)
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, SSLError
 from unittest.mock import Mock, patch
 
 from opensandbox_server.api import templates as templates_api
@@ -38,16 +45,28 @@ from opensandbox_server.services.templates.template_models import (
     FastSandboxTemplatePhase,
     FastSandboxTemplateRecord,
 )
-from opensandbox_server.services.templates.template_service import FastSandboxTemplateService
+from opensandbox_server.services.templates.template_service import (
+    FastSandboxTemplateService,
+    effective_machine,
+)
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.informer import WorkloadInformer
+from opensandbox_server.services.fast_sandbox import create_mapping
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 
 
 def _config(namespace: str = "ns-1", runtime: str = "kubernetes") -> AppConfig:
     config = AppConfig(
         server=ServerConfig(host="0.0.0.0", port=8080, api_key="x"),
-        runtime=RuntimeConfig(type=runtime, execd_image="opensandbox/execd:1.1.0"),
+        # Pinned to the classic topology: most tests here assert env projection
+        # without EXECD_INIT. Init-mode projection is covered by the
+        # execd_init_service fixture (the config default is execd_run_as_init
+        # = true; see test_config.py).
+        runtime=RuntimeConfig(
+            type=runtime,
+            execd_image="opensandbox/execd:1.1.0",
+            execd_run_as_init=False,
+        ),
     )
     if runtime != "docker":
         config.kubernetes = KubernetesRuntimeConfig(
@@ -57,11 +76,27 @@ def _config(namespace: str = "ns-1", runtime: str = "kubernetes") -> AppConfig:
     return config
 
 
+def _pool_cr(*, resource_aware: bool = False) -> dict:
+    """The default SandboxPool CR that fsb template creates resolve."""
+    profile: dict = {"cpu": "500m", "memory": "512Mi", "pids": 128}
+    if resource_aware:
+        profile["mode"] = "ResourceAware"
+        profile["overcommitRatio"] = {"cpu": "2", "memory": "2"}
+    return {
+        "apiVersion": "sandbox.fast.io/v1alpha2",
+        "kind": "SandboxPool",
+        "metadata": {"name": "default-pool", "namespace": "ns-1", "uid": "pool-uid"},
+        "spec": {"sandboxResources": profile},
+    }
+
+
 class _FakeTemplateCRs:
-    """In-memory SandboxTemplate CR store behind a mocked CustomObjectsApi."""
+    """In-memory fast-sandbox CR store behind a mocked CustomObjectsApi:
+    the SandboxTemplate CRs plus the SandboxPool CRs that create reads resolve."""
 
     def __init__(self):
         self.crs: dict[tuple[str, str], dict] = {}
+        self.pools: dict[tuple[str, str], dict] = {("ns-1", "default-pool"): _pool_cr()}
         self.created: list[dict] = []
         self.deleted: list[tuple[str, str]] = []
 
@@ -90,17 +125,19 @@ class _FakeTemplateCRs:
             return deepcopy(body)
 
         def get_cr(**kwargs):
-            cr = self.crs.get((kwargs["namespace"], kwargs["name"]))
+            store = self.pools if kwargs["plural"] == "sandboxpools" else self.crs
+            cr = store.get((kwargs["namespace"], kwargs["name"]))
             if cr is None:
                 raise ApiException(status=404)
             return deepcopy(cr)
 
         def list_crs(**kwargs):
+            store = self.pools if kwargs["plural"] == "sandboxpools" else self.crs
             return {
                 "metadata": {"resourceVersion": "1"},
                 "items": [
                     deepcopy(cr)
-                    for (namespace, _), cr in self.crs.items()
+                    for (namespace, _), cr in store.items()
                     if namespace == kwargs["namespace"]
                 ],
             }
@@ -117,6 +154,7 @@ class _FakeTemplateCRs:
         api.list_namespaced_custom_object.side_effect = list_crs
         api.delete_namespaced_custom_object.side_effect = delete_cr
         k8s._custom_objects_api = api
+        k8s._custom_objects_api_without_retries = api
 
     def set_status(self, namespace: str, name: str, status: dict) -> None:
         self.crs[(namespace, name)]["status"] = deepcopy(status)
@@ -215,6 +253,19 @@ def test_repository_metadata_filter(repo):
     assert dotted.items[0].template_id == "tpl-3"
 
 
+@pytest.mark.parametrize("key", ['a"b', "a\\b", "a[0]", "$"])
+def test_repository_metadata_filter_keys_are_literal(repo, key):
+    # Filter keys come straight from the query string, so characters that
+    # mean something in a JSON path must neither break the query nor nest.
+    repo.create(service_record("tpl-match", "ns-1", metadata={key: "x"}))
+    repo.create(service_record("tpl-other", "ns-1", metadata={"a": "x"}))
+
+    result = repo.list(FastSandboxTemplateListQuery(namespace="ns-1", metadata={key: "x"}))
+
+    assert [item.template_id for item in result.items] == ["tpl-match"]
+    assert result.total_items == 1
+
+
 def service_record(template_id, namespace, metadata=None):
     return FastSandboxTemplateRecord(
         template_id=template_id,
@@ -304,6 +355,23 @@ def test_create_rejects_native_oci_before_side_effects(service, crs):
     assert not crs.created
 
 
+@pytest.mark.parametrize("alias", ["storage", "ephemeral-storage"])
+def test_create_rejects_sandbox_disk_quota_aliases(service, crs, alias):
+    """The sandbox writable-layer quota aliases are not template keys.
+
+    Template resourceLimits describe guest machine sizing (disk = guest
+    rootfs size), and the shared sandbox-create component must not promise
+    the aliases here.
+    """
+    with pytest.raises(HTTPException) as excinfo:
+        service.create_template(_create_request(resourceLimits={"cpu": "1", alias: "10G"}))
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert alias in excinfo.value.detail["message"]
+    assert "cpu, memory, disk" in excinfo.value.detail["message"]
+    assert not crs.created
+
+
 @pytest.mark.parametrize("manifest_ref", [
     None,
     "oci://registry.example.com/team/templates:latest",
@@ -387,6 +455,93 @@ def test_create_maps_disk_resource_to_rootfs_size(service, crs):
     assert spec["machine"] == {"vcpu": "1", "memory": "512Mi"}
 
 
+def test_effective_machine_declared():
+    spec = {"resourceLimits": {"cpu": "2", "memory": "1Gi", "disk": "5Gi"}}
+    assert effective_machine(spec) == {"cpu": "2", "memory": "1Gi"}
+
+
+def test_effective_machine_defaults_when_undeclared():
+    assert effective_machine({}) == {"cpu": "1", "memory": "512Mi"}
+    assert effective_machine({"resourceLimits": None}) == {"cpu": "1", "memory": "512Mi"}
+
+
+@pytest.mark.parametrize(
+    "limits, expected",
+    [
+        ({"cpu": "4"}, {"cpu": "4", "memory": "512Mi"}),
+        ({"memory": "2Gi"}, {"cpu": "1", "memory": "2Gi"}),
+    ],
+)
+def test_effective_machine_partial_declaration(limits, expected):
+    assert effective_machine({"resourceLimits": limits}) == expected
+
+
+def test_effective_machine_prefers_pinned_machine():
+    """A pinned machine is echoed verbatim; resourceLimits never re-derives it."""
+    spec = {
+        "resourceLimits": {"cpu": "1", "memory": "512Mi"},
+        "machine": {"cpu": "2", "memory": "1Gi"},
+    }
+    assert effective_machine(spec) == {"cpu": "2", "memory": "1Gi"}
+
+
+def test_create_persists_effective_machine(service, crs, repo):
+    record = service.create_template(_create_request())
+    assert record.spec["machine"] == {"cpu": "2", "memory": "1Gi"}
+    assert "disk" not in record.spec["machine"]
+    # resourceLimits stays verbatim for the API echo (disk included).
+    assert record.spec["resourceLimits"] == {"cpu": "2", "memory": "1Gi", "disk": "5Gi"}
+    assert crs.created[-1]["spec"]["machine"] == {"vcpu": "2", "memory": "1Gi"}
+    assert repo.get(record.template_id, "ns-1").spec["machine"] == {"cpu": "2", "memory": "1Gi"}
+
+
+def test_create_persists_default_and_partial_machine(service, crs):
+    record = service.create_template(_create_request(resourceLimits=None))
+    assert record.spec["machine"] == {"cpu": "1", "memory": "512Mi"}
+
+    record = service.create_template(_create_request(resourceLimits={"memory": "2Gi"}))
+    assert record.spec["machine"] == {"cpu": "1", "memory": "2Gi"}
+    assert crs.created[-1]["spec"]["machine"] == {"vcpu": "1", "memory": "2Gi"}
+
+
+def test_resolve_artifact_derives_machine_for_legacy_rows(service, repo):
+    """Rows written before OSEP-0026 carry no machine key; resolve derives it."""
+    record = FastSandboxTemplateRecord(
+        template_id="tpl-legacy",
+        namespace="ns-1",
+        crd_name="tpl-legacy",
+        spec={
+            "image": "alpine:3.19",
+            "publish": "s3://b/p",
+            "format": "native",
+            "resourceLimits": {"cpu": "2", "memory": "1Gi", "disk": "5Gi"},
+        },
+        phase=FastSandboxTemplatePhase.SUCCEEDED,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    repo.create(record)
+    artifact_ref, _entrypoint, machine = service.resolve_template_artifact("tpl-legacy")
+    assert artifact_ref == "tpl-legacy"
+    assert machine == {"cpu": "2", "memory": "1Gi"}
+
+
+def test_resolve_artifact_derives_default_machine_for_legacy_row(service, repo):
+    record = service_record("tpl-legacy-default", "ns-1")
+    record.phase = FastSandboxTemplatePhase.SUCCEEDED
+    repo.create(record)
+    _artifact_ref, _entrypoint, machine = service.resolve_template_artifact("tpl-legacy-default")
+    assert machine == {"cpu": "1", "memory": "512Mi"}
+
+
+def test_resolve_artifact_echoes_pinned_machine(service, crs):
+    record = service.create_template(_create_request(resourceLimits={"cpu": "2", "memory": "1Gi"}))
+    crs.set_status("ns-1", record.crd_name, {"phase": "Succeeded", "manifestRef": "s3://b/m"})
+    _converge(service, crs, "ns-1", record.crd_name)
+    _artifact_ref, _entrypoint, machine = service.resolve_template_artifact(record.template_id)
+    assert machine == {"cpu": "2", "memory": "1Gi"}
+
+
 def test_create_projects_env_to_crd(service, crs):
     service.create_template(_create_request(env={"LOG_LEVEL": "info", "API_KEY": "k"}))
     spec = crs.created[-1]["spec"]
@@ -413,7 +568,6 @@ def execd_init_service(repo, crs, monkeypatch):
 
 
 def test_create_injects_execd_init_env_when_enabled(execd_init_service, crs):
-    # A client-provided EXECD_INIT must not win over the server switch.
     record = execd_init_service.create_template(
         _create_request(env={"EXECD_INIT": "0", "LOG_LEVEL": "info"})
     )
@@ -426,7 +580,7 @@ def test_create_injects_execd_init_env_when_enabled(execd_init_service, crs):
     assert crs.created[-1]["spec"]["envs"] == [{"name": "EXECD_INIT", "value": "1"}]
 
 
-def test_create_does_not_inject_execd_init_by_default(service, crs):
+def test_create_does_not_inject_execd_init_when_disabled(service, crs):
     service.create_template(_create_request(env={"LOG_LEVEL": "info"}))
     envs = {e["name"]: e["value"] for e in crs.created[-1]["spec"]["envs"]}
     assert envs == {"LOG_LEVEL": "info"}
@@ -457,15 +611,158 @@ def test_create_rejects_env_names_with_trailing_whitespace(service, crs, whitesp
 
 
 def test_create_rolls_back_row_on_crd_conflict(service, crs, repo):
-    crs.crs[("ns-1", "tpl-dup")] = {"metadata": {"name": "tpl-dup", "namespace": "ns-1"}}
+    foreign_cr = {
+        "metadata": {"name": "tpl-dup", "namespace": "ns-1"},
+        "spec": {"indexKey": "different-build"},
+    }
+    crs.crs[("ns-1", "tpl-dup")] = foreign_cr
 
     with patch(
-        "opensandbox_server.services.templates.template_service.uuid.uuid4",
-        return_value=type("U", (), {"__str__": lambda self: "dup"})(),
+        "opensandbox_server.services.templates.template_service.uuid.uuid4", return_value="dup"
     ):
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(HTTPException) as excinfo:
             service.create_template(_create_request())
     assert excinfo.value.status_code == 409
+    assert repo.get("tpl-dup", "ns-1") is None
+    assert crs.crs[("ns-1", "tpl-dup")] == foreign_cr
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError(),
+        ApiException(status=0),
+        ApiException(status=408),
+        ApiException(status=409),
+        ApiException(status=504),
+    ],
+    ids=["read-timeout", "transport", "408", "409", "504"],
+)
+def test_template_create_recovers_accepted_build_after_lost_response(client, service, crs, failure):
+    k8s = service._kubernetes()
+    create = k8s.get_custom_objects_api().create_namespaced_custom_object
+    store = create.side_effect
+
+    def store_then_fail(**kwargs):
+        store(**kwargs)
+        raise failure
+
+    create.side_effect = store_then_fail
+    with patch.object(k8s, "get_custom_object", wraps=k8s.get_custom_object) as lookup:
+        response = client.post(
+            "/v1/templates", json=_create_request().model_dump(by_alias=True, exclude_none=True)
+        )
+
+    assert response.status_code == 201
+    template_id = response.json()["templateId"]
+    create.assert_called_once()
+    lookup.assert_called_once_with(
+        "sandbox.fast.io",
+        "v1alpha2",
+        "ns-1",
+        "sandboxtemplates",
+        template_id,
+        use_cache=False,
+    )
+    assert crs.created[0]["metadata"]["name"] == template_id
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+    crs.set_status("ns-1", template_id, {"phase": "Succeeded"})
+    _converge(service, crs, "ns-1", template_id)
+    assert client.get(f"/v1/templates/{template_id}").json()["status"]["phase"] == "Succeeded"
+
+
+def test_template_create_sends_one_post_after_tls_error(repo):
+    service = FastSandboxTemplateService(_config(), repository=repo)
+    cfg = Configuration(host="https://kubernetes.test")
+    cfg.proxy = None
+    with (
+        patch.object(K8sClient, "_load_config"),
+        patch.object(Configuration, "get_default_copy", side_effect=lambda: deepcopy(cfg)),
+        patch.object(WorkloadInformer, "start"),
+        patch.object(HTTPConnectionPool, "_make_request", side_effect=SSLError("TLS EOF")) as send,
+        pytest.raises(HTTPException) as error,
+    ):
+        service.create_template(_create_request())
+
+    assert error.value.status_code == 503
+    methods = [call.args[1] for call in send.call_args_list]
+    assert methods.count("POST") == 1
+    assert methods.count("GET") > 1
+
+
+def test_template_create_does_not_adopt_foreign_build_after_timeout(service, crs):
+    crs.crs[("ns-1", "tpl-dup")] = {
+        "metadata": {"name": "tpl-dup", "namespace": "ns-1"},
+        "spec": {"indexKey": "different-build"},
+    }
+    api = service._kubernetes().get_custom_objects_api()
+    api.create_namespaced_custom_object.side_effect = TimeoutError()
+    with patch(
+        "opensandbox_server.services.templates.template_service.uuid.uuid4", return_value="dup"
+    ):
+        with pytest.raises(HTTPException) as error:
+            service.create_template(_create_request())
+    assert error.value.status_code == 409
+    assert service.list_templates() == ([], 0)
+    assert ("ns-1", "tpl-dup") in crs.crs
+
+
+@pytest.mark.parametrize("lookup_status", [404, 503])
+@pytest.mark.parametrize(
+    "create_error", [TimeoutError("response lost"), ApiException(status=409)], ids=["timeout", "409"]
+)
+def test_template_create_retains_id_when_confirmation_is_inconclusive(
+    service, crs, create_error, lookup_status
+):
+    api = service._kubernetes().get_custom_objects_api()
+    store = api.create_namespaced_custom_object.side_effect
+    api.create_namespaced_custom_object.side_effect = create_error
+    api.get_namespaced_custom_object.side_effect = ApiException(status=lookup_status)
+
+    with pytest.raises(HTTPException) as error:
+        service.create_template(_create_request())
+
+    assert error.value.status_code == 503
+    submitted = api.create_namespaced_custom_object.call_args.kwargs
+    template_id = submitted["body"]["metadata"]["name"]
+    assert template_id in error.value.detail["message"]
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+    assert "ns-1" in service._watched_namespaces
+
+    service._on_template_event("ns-1")(
+        "MODIFIED",
+        {
+            "metadata": {"name": template_id},
+            "spec": {"indexKey": "other-build"},
+            "status": {"phase": "Succeeded"},
+        },
+    )
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.PENDING
+
+    # The original POST can commit after the verification GET.
+    store(**submitted)
+    crs.set_status("ns-1", template_id, {"phase": "Building"})
+    _converge(service, crs, "ns-1", template_id)
+    assert service.get_template(template_id).phase is FastSandboxTemplatePhase.BUILDING
+    api.create_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (ApiException(status=422, reason="invalid template"), 400),
+        (ApiException(status=403), 503),
+        (MaxRetryError(Mock(), "/templates", ConnectTimeoutError()), 503),
+    ],
+)
+def test_template_create_discards_definite_failures(service, failure, expected_status):
+    api = service._kubernetes().get_custom_objects_api()
+    api.create_namespaced_custom_object.side_effect = failure
+    with pytest.raises(HTTPException) as error:
+        service.create_template(_create_request())
+    assert error.value.status_code == expected_status
+    assert service.list_templates() == ([], 0)
+    api.get_namespaced_custom_object.assert_not_called()
 
 
 def test_get_reads_watch_converged_row(service, crs, repo):
@@ -574,13 +871,12 @@ def test_resolve_artifact_requires_succeeded(service, crs):
 
     crs.set_status("ns-1", record.crd_name, {"phase": "Succeeded", "manifestRef": "s3://b/m"})
     _converge(service, crs, "ns-1", record.crd_name)
-    artifact_ref, entrypoint = service.resolve_template_artifact(record.template_id)
+    artifact_ref, entrypoint, machine = service.resolve_template_artifact(record.template_id)
     assert artifact_ref == record.template_id
     assert entrypoint == ["sleep", "1"]
 
 
 def test_resolve_gate_trusts_db_row_not_crd(service, crs):
-    """The create gate reads the DB projection only."""
     record = service.create_template(_create_request(entrypoint=["sleep", "1"]))
 
     # CR already says Succeeded but the event has not been delivered: 404.
@@ -593,7 +889,7 @@ def test_resolve_gate_trusts_db_row_not_crd(service, crs):
     # if the CR store regresses afterwards (the gate never re-reads the CR).
     _converge(service, crs, "ns-1", record.crd_name)
     crs.set_status("ns-1", record.crd_name, {"phase": "Failed"})
-    artifact_ref, entrypoint = service.resolve_template_artifact(record.template_id)
+    artifact_ref, entrypoint, _machine = service.resolve_template_artifact(record.template_id)
     assert artifact_ref == record.template_id
     assert entrypoint == ["sleep", "1"]
 
@@ -608,9 +904,6 @@ def test_resolve_restarts_watch_for_non_terminal_rows(service, crs, repo):
         service.resolve_template_artifact(record.template_id)
     assert excinfo.value.status_code == 404
     assert "ns-1" in service._watched_namespaces
-
-
-# -- overlaybd (OCI publication) ------------------------------------------------
 
 
 def _overlaybd_config(**overrides) -> KubernetesRuntimeConfig:
@@ -658,7 +951,9 @@ def test_resolve_overlaybd_returns_manifest_ref(overlaybd_service, crs):
     manifest_ref = "oci://registry.example.com/sandbox/templates@sha256:" + "a" * 64
     crs.set_status("ns-1", record.crd_name, {"phase": "Succeeded", "manifestRef": manifest_ref})
     _converge(overlaybd_service, crs, "ns-1", record.crd_name)
-    artifact_ref, entrypoint = overlaybd_service.resolve_template_artifact(record.template_id)
+    artifact_ref, entrypoint, _machine = overlaybd_service.resolve_template_artifact(
+        record.template_id
+    )
     assert artifact_ref == manifest_ref
     assert entrypoint == ["sleep", "1"]
 
@@ -810,6 +1105,16 @@ def test_routes_list_filters_on_empty_metadata_value(client, service):
     assert [item["templateId"] for item in payload["items"]] == [empty.template_id]
 
 
+def test_routes_list_rejects_malformed_metadata_filter(client, service):
+    service.create_template(_create_request(metadata={"env": "prod"}))
+
+    listing = client.get("/v1/templates", params={"metadata": "env=prod&broken"})
+    assert listing.status_code == 400, listing.text
+    detail = listing.json()["detail"]
+    assert detail["code"] == "INVALID_METADATA_FORMAT"
+    assert "bad query field" in detail["message"]
+
+
 def test_routes_reject_extra_fields(client):
     response = client.post(
         "/v1/templates",
@@ -863,7 +1168,8 @@ def test_template_mode_request_validation():
 
 class _StubFastPath:
     def __init__(self):
-        self.last_create = None
+        self.last_create: pb2.CreateSandboxRequest | None = None
+        self.get_pool_calls = 0
         info = pb2.SandboxInfo(
             identity=pb2.SandboxIdentity(uid="u-1", name="sbx", namespace="ns-1"),
             runtime=pb2.RuntimeInfo(state=pb2.RUNTIME_STATE_READY),
@@ -876,6 +1182,11 @@ class _StubFastPath:
     def create_sandbox(self, request, *, wait_timeout_millis=None):
         self.last_create = request
         return self._response
+
+    def get_pool(self, namespace, pool_ref):
+        self.get_pool_calls += 1
+        # No sandbox_resource_profile: older FastPath shape, gate stays closed.
+        return pb2.PoolInfo(namespace=namespace, name=pool_ref)
 
     def close(self):
         return None
@@ -900,6 +1211,7 @@ def test_template_mode_create_maps_artifact_and_entrypoint(service, crs, oci):
 
     with patch.object(K8sClient, "_load_config"):
         k8s = K8sClient(KubernetesRuntimeConfig())
+    crs.install(k8s)
     stub = _StubFastPath()
     sandbox_service = FastSandboxService(
         _config(), fastpath_client=stub, k8s_client=k8s, template_service=service
@@ -917,6 +1229,85 @@ def test_template_mode_create_maps_artifact_and_entrypoint(service, crs, oci):
     assert stub.last_create.pool_ref == "default-pool"
     assert response.id.startswith("fsb-")
     assert response.entrypoint == ["python", "app.py"]
+
+
+def test_template_mode_create_reads_pool_mode_from_cr_without_get_pool(service, crs):
+    """Pool mode comes from the watched SandboxPool CR: no GetPool call per
+    create, and a flipped mode is visible on the very next create (no TTL)."""
+    import asyncio
+
+    from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+
+    record = service.create_template(_create_request(entrypoint=["python", "app.py"]))
+    crs.set_status("ns-1", record.crd_name, {"phase": "Succeeded", "manifestRef": "s3://b/m"})
+    _converge(service, crs, "ns-1", record.crd_name)
+
+    with patch.object(K8sClient, "_load_config"):
+        k8s = K8sClient(KubernetesRuntimeConfig())
+    crs.install(k8s)
+    stub = _StubFastPath()
+    sandbox_service = FastSandboxService(
+        _config(), fastpath_client=stub, k8s_client=k8s, template_service=service
+    )
+    request = CreateSandboxRequest.model_validate(
+        {"templateId": record.template_id, "timeout": 3600}
+    )
+
+    def create() -> pb2.CreateSandboxRequest:
+        asyncio.run(sandbox_service.create_sandbox(request))
+        assert stub.last_create is not None
+        return stub.last_create
+
+    try:
+        create()
+        # A LegacySlot pool takes the pool shape: no per-sandbox limits.
+        assert not create().HasField("resources")
+
+        # Same-name recreate with a flipped mode: OSEP-0026 forwarding turns on.
+        crs.pools[("ns-1", "default-pool")] = _pool_cr(resource_aware=True)
+        assert create().resources.limits.cpu == "2"
+        assert create().resources.limits.memory == "1Gi"
+
+        crs.pools[("ns-1", "default-pool")] = _pool_cr()
+        assert not create().HasField("resources")
+        assert stub.get_pool_calls == 0
+    finally:
+        sandbox_service.close()
+
+
+def test_template_mode_create_expiry_stays_anchored_at_created_at(service, crs, monkeypatch):
+    """The pool read precedes the mapping; a slow read must not extend the TTL."""
+    import asyncio
+
+    from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+
+    class LaterDatetime(datetime):
+        """The clock as the mapping would read it after a slow pool read."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=5)
+
+    monkeypatch.setattr(create_mapping, "datetime", LaterDatetime)
+    record = service.create_template(_create_request(entrypoint=["python", "app.py"]))
+    crs.set_status("ns-1", record.crd_name, {"phase": "Succeeded", "manifestRef": "s3://b/m"})
+    _converge(service, crs, "ns-1", record.crd_name)
+
+    with patch.object(K8sClient, "_load_config"):
+        k8s = K8sClient(KubernetesRuntimeConfig())
+    crs.install(k8s)
+    sandbox_service = FastSandboxService(
+        _config(), fastpath_client=_StubFastPath(), k8s_client=k8s, template_service=service
+    )
+    request = CreateSandboxRequest.model_validate(
+        {"templateId": record.template_id, "timeout": 3600}
+    )
+    try:
+        response = asyncio.run(sandbox_service.create_sandbox(request))
+    finally:
+        sandbox_service.close()
+
+    assert response.expires_at == response.created_at.replace(microsecond=0) + timedelta(seconds=3600)
 
 
 def test_template_mode_create_rejects_unknown_template(service):
@@ -955,6 +1346,7 @@ def test_composite_routes_template_id_create_to_fsb(service, crs):
 
     with patch.object(K8sClient, "_load_config"):
         k8s = K8sClient(KubernetesRuntimeConfig())
+    crs.install(k8s)
     fsb = FastSandboxService(
         _config(runtime="kubernetes"),
         fastpath_client=_StubFastPath(),
@@ -967,6 +1359,7 @@ def test_composite_routes_template_id_create_to_fsb(service, crs):
             id="sbx-k8s",
             status=SandboxStatus(state="Pending"),
             created_at=datetime.now(timezone.utc),
+            entrypoint=[],
         )
     )
     composite = CompositeSandboxService(kubernetes, fsb)

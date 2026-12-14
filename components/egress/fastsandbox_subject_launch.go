@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 )
@@ -34,8 +35,9 @@ const fastSandboxRevisionMaxSubjects = 4096
 const fastSandboxRevisionRetainedBudget int64 = 2 * fastSandboxRevisionMaxSubjects * defaultRevisionMaxSnapshotSize
 
 type fastSandboxSubjectSessionConfig struct {
-	parent   string
-	uid, gid int
+	parent       string
+	uid, gid     int
+	tlsAdmission bool
 }
 
 // This is a shared-subject process session, not a sidecar ProcessSession. Its
@@ -46,7 +48,7 @@ type fastSandboxSubjectSession struct {
 	parentInfo, directoryInfo os.FileInfo
 	cfg                       fastSandboxSubjectSessionConfig
 	handoff                   mitmproxy.SubjectRevisionIPCConfig
-	client                    *revision.SubjectLifecycleClient // reserved for the B1b drain worker
+	client                    *revision.SubjectLifecycleClient // used exclusively by the drain worker after publication
 }
 
 func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSandboxSubjectSession, error) {
@@ -110,6 +112,13 @@ func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSan
 		SessionToken: token, ControlGeneration: control,
 		MaxSubjects: fastSandboxRevisionMaxSubjects, MaxSnapshotBytes: defaultRevisionMaxSnapshotSize,
 		RetainedPayloadBudget: fastSandboxRevisionRetainedBudget,
+	}
+	if cfg.tlsAdmission {
+		s.handoff.TLSAdmission = true
+		s.handoff.TLSCapacity = constants.EnvIntRange(constants.EnvFSBTLSCapacity, constants.DefaultFSBTLSCapacity, 1, 1<<20)
+		s.handoff.ProcessTLSCapacity = constants.EnvIntRange(constants.EnvFSBProcessTLSCapacity, constants.DefaultFSBProcessTLSCapacity, 1, 1<<20)
+		// Same operator setting, default and range as the sidecar live bundle.
+		s.handoff.DrainTimeoutSeconds = constants.EnvIntRange(constants.EnvRevisionDrainTimeoutSeconds, constants.DefaultRevisionDrainTimeoutSeconds, 1, 300)
 	}
 	if _, err := mitmproxy.WithSubjectRevision(mitmproxy.Config{}, s.handoff); err != nil {
 		return nil, revision.ErrInvalid
@@ -191,10 +200,18 @@ type fastSandboxSubjectLaunchOwner struct {
 	cfg      fastSandboxSubjectSessionConfig
 	mu       sync.Mutex
 	sessions map[*mitmproxy.Running]*fastSandboxSubjectSession
+	server   *fastSandboxPolicyServer
 	stop     func(*mitmproxy.Running)
 }
 
 func newFastSandboxSubjectLaunchOwner(enabled bool, uid, gid int) (*fastSandboxSubjectLaunchOwner, error) {
+	// The existing caller supplies its installation gate. Once startup has
+	// resolved the profile, use only that immutable result, including for restarts.
+	mode := fastSandboxInterceptionMode{installReceiver: enabled}
+	if startupFSBInterceptionMode != nil {
+		mode = *startupFSBInterceptionMode
+	}
+	enabled = mode.installReceiver
 	if !enabled {
 		return nil, nil
 	}
@@ -206,7 +223,7 @@ func newFastSandboxSubjectLaunchOwner(enabled bool, uid, gid int) (*fastSandboxS
 		return nil, revision.ErrTransportUnavailable
 	}
 	return &fastSandboxSubjectLaunchOwner{
-		cfg:      fastSandboxSubjectSessionConfig{parent: defaultRevisionSessionParent, uid: uid, gid: gid},
+		cfg:      fastSandboxSubjectSessionConfig{parent: defaultRevisionSessionParent, uid: uid, gid: gid, tlsAdmission: mode.credentialBound},
 		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
 		// Subject and sidecar revision session owners use the same fixed 1s
 		// grace period, even when the outer shutdown caller allows longer.
@@ -264,5 +281,48 @@ func (o *fastSandboxSubjectLaunchOwner) close(running *mitmproxy.Running) error 
 		return nil
 	}
 	delete(o.sessions, running)
+	if o.server != nil {
+		o.server.detachSubjectClient(session.client)
+	}
 	return session.close()
+}
+
+// attach is called once after initial launch, before the watcher/actions start.
+func (o *fastSandboxSubjectLaunchOwner) attach(s *fastSandboxPolicyServer, running *mitmproxy.Running) {
+	s.startSubjectDrainWithTLSAdmission(o.cfg.tlsAdmission)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.server = s
+	if session := o.sessions[running]; session != nil {
+		s.publishSubjectClient(session.client, session.handoff)
+	}
+}
+
+// published follows the existing child publication seam. It only records
+// session/replay state under s.mu and never waits for the client mutex.
+// Lock order is m.mu -> o.mu -> s.mu; never acquire these locks in reverse.
+func (o *fastSandboxSubjectLaunchOwner) published(running *mitmproxy.Running) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.server != nil {
+		if session := o.sessions[running]; session != nil {
+			o.server.publishSubjectClient(session.client, session.handoff)
+		}
+	}
+}
+
+func (o *fastSandboxSubjectLaunchOwner) stopDrain() {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	s := o.server
+	o.mu.Unlock()
+	if s != nil {
+		s.subjectDrain.cancel()
+		<-s.subjectDrain.done
+	}
 }

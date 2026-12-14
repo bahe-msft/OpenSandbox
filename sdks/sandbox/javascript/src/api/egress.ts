@@ -69,7 +69,25 @@ export interface paths {
          */
         delete: {
             parameters: {
-                query?: never;
+                query?: {
+                    /**
+                     * @description When true, destinations removed by this policy change lose their
+                     *     established/related conntrack bypass on the dns+nft sidecar: matching
+                     *     keep-alive flows are dropped. Opt-in because tearing down long-lived
+                     *     connections can surprise callers that only meant to block new dials.
+                     *     The teardown rules stay installed across later policy applies until
+                     *     the destination is allowed again or the kernel's established-flow
+                     *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
+                     *     default) has passed since the change. `POST /policy` ignores this
+                     *     parameter.
+                     *
+                     *     Unsupported configurations return `501 Not Implemented` without
+                     *     changing the policy: `dns`-only enforcement (no nftables chain), the
+                     *     experimental revision runtime, and an upstream proxy
+                     *     (`OPENSANDBOX_EGRESS_UPSTREAM_PROXY`) combined with transparent MITM.
+                     */
+                    dropEstablished?: boolean;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -99,6 +117,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 500: components["responses"]["InternalServerError"];
+                501: components["responses"]["DropEstablishedNotImplemented"];
                 /**
                  * @description The internal experimental revision runtime is unavailable, the
                  *     mutation outcome could not be confirmed, or sticky recovery is
@@ -131,7 +150,25 @@ export interface paths {
          */
         patch: {
             parameters: {
-                query?: never;
+                query?: {
+                    /**
+                     * @description When true, destinations removed by this policy change lose their
+                     *     established/related conntrack bypass on the dns+nft sidecar: matching
+                     *     keep-alive flows are dropped. Opt-in because tearing down long-lived
+                     *     connections can surprise callers that only meant to block new dials.
+                     *     The teardown rules stay installed across later policy applies until
+                     *     the destination is allowed again or the kernel's established-flow
+                     *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
+                     *     default) has passed since the change. `POST /policy` ignores this
+                     *     parameter.
+                     *
+                     *     Unsupported configurations return `501 Not Implemented` without
+                     *     changing the policy: `dns`-only enforcement (no nftables chain), the
+                     *     experimental revision runtime, and an upstream proxy
+                     *     (`OPENSANDBOX_EGRESS_UPSTREAM_PROXY`) combined with transparent MITM.
+                     */
+                    dropEstablished?: boolean;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -160,6 +197,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 500: components["responses"]["InternalServerError"];
+                501: components["responses"]["DropEstablishedNotImplemented"];
                 /**
                  * @description The internal experimental revision runtime is unavailable, the
                  *     mutation outcome could not be confirmed, or sticky recovery is
@@ -480,6 +518,13 @@ export interface components {
             /** @description Optional human-readable reason when the sidecar returns extra context. */
             reason?: string;
             policy?: components["schemas"]["NetworkPolicy"];
+            /**
+             * @description Present when the request set `dropEstablished=true`. Best-effort count of
+             *     TCP conntrack flows whose original destination matched destinations the
+             *     new policy no longer allows. The sidecar also installs nft drop rules
+             *     ahead of `ct state established,related accept` for those destinations.
+             */
+            droppedEstablished?: number;
         };
         /**
          * @description Egress network policy matching the sidecar `/policy` request body.
@@ -588,8 +633,9 @@ export interface components {
          *     - `exchange`: no local material. Egress resolves header sets per
          *       request from a header-resolver service addressed by `endpoint`.
          *       Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-         *       Unix domain socket) and `https://host[:port]` (TLS); anything else
-         *       is rejected with 400.
+         *       Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+         *       loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+         *       anything else is rejected with 400.
          *
          *     Fields of the other kind must be absent; for example `value` together
          *     with `type: exchange` is rejected with 400.
@@ -651,7 +697,7 @@ export interface components {
          *     - `apiKey`: `type: apiKey` plus `name` and `credential`.
          *     - `customHeaders`: `type: customHeaders` plus `headers`.
          *     - `passthrough`: `type: passthrough`, no credential reference.
-         *     - typeless exchange: `type` omitted with only `credential` set. The
+         *     - typeless exchange: `type` omitted with `credential` set. The
          *       referenced credential must be exchange-sourced; egress resolves the
          *       header set per request from the credential's endpoint.
          *
@@ -678,6 +724,11 @@ export interface components {
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
             /**
+             * @description Optional. Typeless exchange auth only. Resolve after buffering a fixed-length body up to 1 MiB and send the SHA-256 digest of its forwarded bytes.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
+            /**
              * @description Optional placeholder replacement set. Accepted for the five static
              *     kinds; must be absent for the typeless exchange form.
              */
@@ -696,11 +747,16 @@ export interface components {
             /** @description Request surfaces where the placeholder may be replaced. Query and path replacements are URL-encoded, JSON string bodies are escaped, x-www-form-urlencoded bodies are form-encoded, compressed bodies are skipped, and multipart bodies are skipped. */
             in: ("path" | "query" | "header" | "body")[];
         };
-        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` only for the typeless exchange form. */
+        /** @description Sanitized auth shape — `type` (plus `name` for `apiKey`) for static kinds; `credential` and optional `bodyDigest` for the typeless exchange form. */
         CredentialAuthMetadata: {
             type?: string;
             name?: string;
             credential?: string;
+            /**
+             * @description Configured digest mode for typeless exchange auth.
+             * @enum {string}
+             */
+            bodyDigest?: "sha256";
         };
     };
     responses: {
@@ -733,6 +789,19 @@ export interface components {
         };
         /** @description The request conflicts with the current Credential Vault revision. */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /**
+         * @description `dropEstablished=true` was requested but this sidecar cannot honor it
+         *     (`dns`-only enforcement, the experimental revision runtime, or an
+         *     upstream proxy with transparent MITM). The policy was not changed.
+         */
+        DropEstablishedNotImplemented: {
             headers: {
                 [name: string]: unknown;
             };

@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -31,8 +32,21 @@ import (
 
 const maxPolicyBodyBytes = 1 << 20
 
+// readBodyWithLimit reads at most limit bytes and fails when the body is
+// longer, instead of silently dropping the rest.
+func readBodyWithLimit(body io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("body exceeds %d bytes", limit)
+	}
+	return data, nil
+}
+
 func readPolicyRequestBody(r *http.Request) (string, error) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBodyBytes))
+	body, err := readBodyWithLimit(r.Body, maxPolicyBodyBytes)
 	if err != nil {
 		return "", err
 	}
@@ -64,24 +78,23 @@ func mergeEgressRules(base, additions []policy.EgressRule) []policy.EgressRule {
 		return base
 	}
 	out := make([]policy.EgressRule, 0, len(base)+len(additions))
-	seen := make(map[string]struct{})
+	patched := make(map[string]struct{}, len(additions))
 
-	// patch rules win on same target; base fills the rest
+	// patch rules win on same scope; base fills the rest
 	for _, r := range additions {
 		key := mergeKey(r)
-		if _, ok := seen[key]; ok {
+		if _, ok := patched[key]; ok {
 			continue
 		}
-		seen[key] = struct{}{}
+		patched[key] = struct{}{}
 		out = append(out, r)
 	}
+	// Only patched scopes are replaced: dropping an untouched same-scope base
+	// duplicate could remove a shadowing deny (nft is deny-wins) and fail open.
 	for _, r := range base {
-		key := mergeKey(r)
-		if _, ok := seen[key]; ok {
-			continue
+		if _, ok := patched[mergeKey(r)]; !ok {
+			out = append(out, r)
 		}
-		seen[key] = struct{}{}
-		out = append(out, r)
 	}
 	return out
 }

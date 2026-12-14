@@ -38,6 +38,14 @@ class SnapshotState(str, Enum):
     FAILED = "Failed"
 
 
+@dataclass(frozen=True, slots=True)
+class SnapshotCreateSource:
+    """Source identity and image captured for replaying a snapshot submission."""
+
+    uid: str
+    image: str
+
+
 @dataclass(slots=True)
 class SnapshotRestoreConfig:
     """
@@ -51,13 +59,23 @@ class SnapshotRestoreConfig:
 
     image: str | None = None
     backend: str | None = None
+    # Source sandbox's per-sandbox limits, replayed on restore.
+    limits: dict[str, str] | None = None
+    # Persisted alongside the captured limits while a Full submission can replay.
+    create_source: SnapshotCreateSource | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        values = asdict(self)
+        if self.create_source is None:
+            del values["create_source"]
+        return values
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> "SnapshotRestoreConfig":
-        return cls(**{item.name: values[item.name] for item in fields(cls) if item.name in values})
+        config = {item.name: values[item.name] for item in fields(cls) if item.name in values}
+        if (source := config.get("create_source")) is not None:
+            config["create_source"] = SnapshotCreateSource(uid=source["uid"], image=source["image"])
+        return cls(**config)
 
 
 @dataclass(slots=True)
@@ -83,6 +101,10 @@ class SnapshotRecord:
     namespace: str | None = None
     name: str | None = None
     description: str | None = None
+    # Artifact class: None means the default "full" (legacy rows and
+    # explicit full requests persist identically); "rootfsOnly" is the only
+    # persisted non-default value.
+    mode: str | None = None
     restore_config: SnapshotRestoreConfig = field(default_factory=SnapshotRestoreConfig)
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
@@ -92,6 +114,7 @@ class SnapshotRecord:
 
 
 __all__ = [
+    "SnapshotCreateSource",
     "SnapshotState",
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",

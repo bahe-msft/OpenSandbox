@@ -47,7 +47,7 @@ func DeleteFile(filePath string) error {
 	}
 
 	if fileInfo.IsDir() {
-		return fmt.Errorf("path is a directory: %s", filePath)
+		return fmt.Errorf("%w: %s", errPathIsDirectory, filePath)
 	}
 
 	if err := os.Remove(absPath); err != nil {
@@ -104,7 +104,7 @@ func RenameFile(item model.RenameFileItem) error {
 	}
 
 	if _, err := os.Stat(dstPath); err == nil {
-		return fmt.Errorf("destination path already exists: %s", item.Dest)
+		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
 	if err := os.Rename(srcPath, dstPath); err != nil {
@@ -201,7 +201,7 @@ func fileType(fileInfo os.FileInfo) string {
 }
 
 func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error) {
-	createdAt := getFileCreateTime(fileInfo)
+	createdAt := getFileCreateTime(absPath, fileInfo)
 	if data, ok := fileInfo.Sys().(*syscall.Win32FileAttributeData); ok && data != nil {
 		createdAt = time.Unix(0, data.CreationTime.Nanoseconds())
 	}

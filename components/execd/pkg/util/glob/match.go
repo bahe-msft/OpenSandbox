@@ -31,6 +31,11 @@ func PathMatch(pattern, name string) (bool, error) {
 	return matchWithSeparator(pattern, name, filepath.Separator, true)
 }
 
+// ValidPattern reports whether pattern is well formed for PathMatch.
+func ValidPattern(pattern string) bool {
+	return globutil.ValidatePathPattern(pattern) && negationGroupsClosed(pattern, filepath.Separator)
+}
+
 func matchWithSeparator(pattern, name string, separator rune, validate bool) (matched bool, err error) {
 	return doMatchWithSeparator(pattern, name, separator, validate, -1, -1, -1, -1, 0, 0)
 }
@@ -43,7 +48,12 @@ func doMatchWithSeparator(pattern, name string, separator rune, validate bool, d
 MATCH:
 	for nameIdx < nameLen {
 		if patIdx < patLen {
-			switch pattern[patIdx] {
+			op := pattern[patIdx]
+			if op == '!' && (patIdx+1 >= patLen || pattern[patIdx+1] != '(') {
+				// Only "!(" opens a negated group; any other '!' matches itself.
+				op = 0
+			}
+			switch op {
 			case '*':
 				if patIdx++; patIdx < patLen && pattern[patIdx] == '*' {
 					// doublestar - must begin with a path separator, otherwise we'll

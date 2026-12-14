@@ -59,12 +59,12 @@ func (c *Controller) createBashSession(req *CreateContextRequest) (string, error
 	env := newBashSessionEnv()
 	resolvedCwd, err := pathutil.ExpandPathWithEnv(req.Cwd, env)
 	if err != nil {
-		return "", fmt.Errorf("resolve request cwd %s: %w", req.Cwd, err)
+		return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 	}
 	if resolvedCwd != "" {
 		err := os.MkdirAll(resolvedCwd, os.ModePerm)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, req.Cwd, err)
 		}
 	}
 
@@ -196,16 +196,27 @@ func (s *bashSession) start() error {
 	return nil
 }
 
-func (s *bashSession) trackCurrentProcess(pid int) {
+func (s *bashSession) trackRunProcess(pid int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.currentProcessPid = pid
+	if !s.started {
+		// close() ran after this run passed its started check, so nothing
+		// else will stop this process group.
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			log.Warn("bash session: kill process group %d started after close: %v", pid, err)
+		}
+		return
+	}
+	if s.runPids == nil {
+		s.runPids = make(map[int]struct{})
+	}
+	s.runPids[pid] = struct{}{}
 }
 
-func (s *bashSession) untrackCurrentProcess() {
+func (s *bashSession) untrackRunProcess(pid int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.currentProcessPid = 0
+	delete(s.runPids, pid)
 }
 
 //nolint:gocognit
@@ -262,6 +273,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	shell, args := shellCommand(scriptPath)
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// killProcessGroupOnDone owns cancellation. Disable the competing exec.Cmd
+	// watcher, which kills only the leader and, in init mode where Cmd.Wait is
+	// never called, never exits.
+	cmd.Cancel = nil
 	// Do not pass envSnapshot via cmd.Env to avoid "argument list too long" when session env is large.
 	// Child inherits parent env (nil => default in Go). The script file already has "export K=V" for
 	// all session vars at the top, so the session environment is applied when the script runs.
@@ -284,8 +299,9 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
 	defer stdoutR.Close()
-	defer s.untrackCurrentProcess()
-	s.trackCurrentProcess(cmd.Process.Pid)
+	runPid := cmd.Process.Pid
+	s.trackRunProcess(runPid)
+	defer s.untrackRunProcess(runPid)
 
 	stopGroupKill := killProcessGroupOnDone(ctx, cmd.Process.Pid)
 	defer stopGroupKill()
@@ -538,9 +554,11 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	if cwd != "" {
+		// A directory removed since the last run must not leave the command
+		// running in execd's own working directory.
 		b.WriteString("cd ")
 		b.WriteString(shellEscape(cwd))
-		b.WriteString("\n")
+		b.WriteString(" || exit\n")
 	}
 
 	b.WriteString(command)
@@ -601,7 +619,10 @@ func parseExportLine(line string) (string, string, bool) {
 	if eq := strings.Index(rest, "="); eq >= 0 {
 		name = rest[:eq]
 		raw := rest[eq+1:]
-		if unquoted, err := strconv.Unquote(raw); err == nil {
+		// Only a double-quoted value is a Go-compatible literal. A single-quoted
+		// one is verbatim shell text: strconv.Unquote would read '\t' or '\\'
+		// as a Go rune literal and turn it into a tab or a single backslash.
+		if unquoted, err := strconv.Unquote(raw); err == nil && strings.HasPrefix(raw, `"`) {
 			value = unquoted
 		} else if unquoted, ok := unquoteShellWord(raw); ok {
 			// POSIX shell word: a concatenation of '...' and "..." segments
@@ -731,13 +752,13 @@ func (s *bashSession) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pid := s.currentProcessPid
-	s.currentProcessPid = 0
+	pids := s.runPids
+	s.runPids = nil
 	s.started = false
 	s.env = nil
 	s.cwd = ""
 
-	if pid != 0 {
+	for pid := range pids {
 		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 			log.Warn("bash session: kill process group %d: %v (process may have already exited)", pid, err)
 		}

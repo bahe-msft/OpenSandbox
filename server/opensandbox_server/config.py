@@ -42,6 +42,8 @@ from pydantic import (
     model_validator,
 )
 
+from opensandbox_server.constants import DEFAULT_SWEEP_CONCURRENCY
+
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
 except ModuleNotFoundError:  # Python 3.10 fallback
@@ -64,7 +66,8 @@ SECURE_ACCESS_ACTIVE_KEY_ENV_VAR = "OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY"
 _HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?:\.(?!-)[A-Za-z0-9-]{1,63})*$")
 _WILDCARD_DOMAIN_RE = re.compile(r"^\*\.(?!-)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$")
 _IPV4_WITH_PORT_RE = re.compile(r"^(?P<ip>(?:\d{1,3}\.){3}\d{1,3})(?::(?P<port>\d{1,5}))?$")
-# ``parse_quantity`` is intentionally permissive (for example, it accepts NaN and the unsupported decimal suffix K), so guard it with Kubernetes' grammar.
+# ``parse_quantity`` is intentionally permissive (it accepts NaN and the unsupported decimal
+# suffix K), so guard it with Kubernetes' grammar.
 _KUBERNETES_QUANTITY_RE = re.compile(
     r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
     r"(?:(?:[eE][+-]?\d+)|(?:[numkMGTPE]|[KMGTPE]i)?)$"
@@ -85,6 +88,7 @@ GATEWAY_ROUTE_MODE_URI = "uri"
 
 EGRESS_MODE_DNS = "dns"
 EGRESS_MODE_DNS_NFT = "dns+nft"
+EGRESS_MODE_FORWARD = "forward"
 
 # ASCII characters Go's net/url leaves unescaped in the host slot
 # (shouldEscape(c, encodeHost)); the egress component parses
@@ -211,29 +215,32 @@ class RenewIntentRedisConfig(BaseModel):
 
 
 class OtelConfig(BaseModel):
-    """Optional OpenTelemetry export for Server and ingested SDK metrics."""
+    """Optional OpenTelemetry export for Server metrics and distributed traces."""
 
     enabled: bool = Field(
         default=False,
         description=(
-            "Enable OTLP metrics export. When false, Server and SDK metrics are noops."
+            "Master switch for OpenTelemetry OTLP export (metrics and traces). "
+            "When false, metrics and trace export are noops."
         ),
     )
     endpoint: Optional[str] = Field(
         default=None,
         description=(
-            "OTLP HTTP metrics endpoint. When omitted, OpenTelemetry uses "
-            "OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT."
+            "OTLP HTTP collector endpoint (e.g. http://otel-collector:4318; "
+            "/v1/metrics and /v1/traces are appended automatically when omitted). "
+            "When omitted, OpenTelemetry uses OTEL_EXPORTER_OTLP_ENDPOINT / "
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT."
         ),
     )
     service_name: str = Field(
         default="opensandbox-server",
-        description="service.name resource attribute for exported metrics.",
+        description="service.name resource attribute for exported metrics and traces.",
     )
     export_interval_millis: int = Field(
         default=60000,
         ge=1000,
-        description="Periodic export interval in milliseconds.",
+        description="Periodic metrics export interval in milliseconds.",
     )
 
 
@@ -302,6 +309,15 @@ class IdlePauseConfig(BaseModel):
         ge=1,
         description="Period between idle sweeps per server replica.",
     )
+    sweep_concurrency: int = Field(
+        default=DEFAULT_SWEEP_CONCURRENCY,
+        ge=1,
+        strict=True,
+        description=(
+            "Maximum concurrent candidate evaluations across namespaces "
+            "within a sweep; also bounds the dedicated pause RPC thread pool."
+        ),
+    )
     activity_ttl_seconds: int = Field(
         default=1800,
         ge=30,
@@ -369,6 +385,9 @@ def _try_decode_base64(s: str) -> bytes | None:
 class SecureAccessKey(BaseModel):
     """A signing key entry for OSEP-0011 signed route verification."""
 
+    # ``key`` is secret signing material: never echo it in validation errors.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     key_id: str = Field(
         ...,
         min_length=1,
@@ -395,7 +414,7 @@ class SecureAccessKey(BaseModel):
     def validate_key_is_base64(cls, v: str) -> str:
         decoded = _try_decode_base64(v)
         if decoded is None:
-            raise ValueError(f"key is not valid base64: {v!r}")
+            raise ValueError("key is not valid base64")
         if not decoded:
             raise ValueError("key must decode to at least 1 byte")
         return v
@@ -469,8 +488,9 @@ class GatewayRouteModeConfig(BaseModel):
         description="Routing mode used by the gateway (wildcard, header, uri).",
     )
 
-    class Config:
-        populate_by_name = True
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
 
 
 class GatewayConfig(BaseModel):
@@ -631,18 +651,19 @@ class ServerConfig(BaseModel):
         default=1024,
         ge=0,
         description=(
-            "Maximum concurrent connections before returning 503. "
-            "Set to 0 to disable (TOML cannot express null). "
-            "Provides backpressure protection under burst load."
+            "Maximum concurrent in-flight HTTP requests before returning 503 "
+            "(/health and /version probes are exempt). Set to 0 to disable "
+            "(TOML cannot express null). Provides backpressure protection "
+            "under burst load without rejecting kubelet probes."
         ),
     )
 
     @field_validator("limit_concurrency", mode="after")
     @classmethod
     def _zero_disables_limit_concurrency(cls, value: Optional[int]) -> Optional[int]:
-        # Translate the TOML-friendly sentinel 0 into None so uvicorn applies
-        # no concurrency cap. TOML has no null literal, so 0 is the only way
-        # to disable the limit from the config file.
+        # Translate the TOML-friendly sentinel 0 into None so no concurrency cap
+        # is applied. TOML has no null literal, so 0 is the only way to disable
+        # the limit from the config file.
         return None if value == 0 else value
     timeout_graceful_shutdown: Optional[int] = Field(
         default=5,
@@ -723,6 +744,13 @@ class ProxyConfig(BaseModel):
 
 
 class KubernetesRuntimeConfig(BaseModel):
+    metadata_sync_pods: bool = Field(
+        default=False,
+        description=(
+            "Synchronize all metadata PATCH label changes to dedicated BatchSandbox Pods "
+            "and persist recreation overrides. Disabled by default."
+        ),
+    )
     kubeconfig_path: Optional[str] = Field(
         default=None,
         description="Absolute path to the kubeconfig file used for API authentication.",
@@ -797,6 +825,12 @@ class KubernetesRuntimeConfig(BaseModel):
         default="fast-sandbox-fastpath.opensandbox.svc:9090",
         description="fast-sandbox Fast-Path Server gRPC endpoint.",
     )
+    fastpath_auth_enabled: bool = Field(
+        default=False,
+        description="Enable FastPath caller authentication and TLS (default false; set true to enforce caller authentication over TLS).",
+    )
+    fastpath_tls_ca_file: Optional[str] = Field(default=None)
+    fastpath_tls_server_name: Optional[str] = Field(default=None)
     fastpath_timeout_seconds: float = Field(
         default=30.0,
         ge=1.0,
@@ -806,6 +840,14 @@ class KubernetesRuntimeConfig(BaseModel):
         default=30.0,
         ge=1.0,
         description="Bounded readiness wait for DataPlaneReady after Create.",
+    )
+    fastpath_checkpoint_timeout_seconds: float = Field(
+        default=120.0,
+        ge=1.0,
+        description=(
+            "Per-RPC gRPC deadline for synchronous snapshot and pause operations "
+            "(local capture/pack, VM release, and remote upload fallback)."
+        ),
     )
     fastpath_resource_pool: str = Field(
         default="default-pool",
@@ -846,6 +888,17 @@ class KubernetesRuntimeConfig(BaseModel):
         description=(
             "Secret entry holding the CA certificate when "
             "kubernetes.template_mitm_ca_secret is set."
+        ),
+    )
+    egress_signing_key_secrets: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Fast-sandbox egress caller-authentication ES512 signing Secrets, "
+            "listed current-version-first; retain the previous version until "
+            "pool rollout plus 15m30s (TTL + leeway) has elapsed. Each Secret "
+            "must carry signing.pub (EC P-521 public key PEM or public JWK) "
+            "and kid (pool.<pool>.v<N>); the server never reads private keys, "
+            "and these Secrets must be separate from template_mitm_ca_secret."
         ),
     )
     workload_provider: Optional[str] = Field(
@@ -889,6 +942,50 @@ class KubernetesRuntimeConfig(BaseModel):
             "Can be overridden per-sandbox via image.pull_policy in create request."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_egress_signing_key_secrets(self) -> "KubernetesRuntimeConfig":
+        seen: set[str] = set()
+        for name in self.egress_signing_key_secrets:
+            if not name.strip():
+                raise ValueError(
+                    "kubernetes.egress_signing_key_secrets entries must be non-empty Secret names."
+                )
+            if name in seen:
+                raise ValueError(
+                    f"kubernetes.egress_signing_key_secrets entries must be unique; {name!r} appears twice."
+                )
+            seen.add(name)
+        if self.template_mitm_ca_secret and self.template_mitm_ca_secret in seen:
+            raise ValueError(
+                "kubernetes.egress_signing_key_secrets must reference dedicated Secrets "
+                f"separate from template_mitm_ca_secret; shared: [{self.template_mitm_ca_secret!r}]."
+            )
+        return self
+
+
+class ExecdConfig(BaseModel):
+    """Top-level configuration for the in-sandbox execd daemon."""
+
+    auth_signing_key_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Path to a JSON key ring file (typically mounted read-only from a K8s Secret) "
+            "containing versioned HMAC master keys ({'active': '<kid>', 'keys': {'<kid>': '<base64>'}}, "
+            "each key >= 32 decoded bytes). Supported on runtime.type = 'kubernetes' only: server injects "
+            "a one-way verifier (sha256:<kid>:<nonce>:<verifier>) into EXECD_ACCESS_TOKEN and derives the "
+            "raw token on GetEndpoint(44772). Rotation contract: retain old key IDs in 'keys' until all "
+            "sandboxes minted under them have terminated."
+        ),
+    )
+
+    @field_validator("auth_signing_key_file")
+    @classmethod
+    def _normalize_auth_signing_key_file(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class ExecdInitResources(BaseModel):
@@ -1127,7 +1224,61 @@ class EgressUpstreamProxyConfig(BaseModel):
         return name
 
 
+class EgressScanConfig(BaseModel):
+    """Administrator-owned scan detection and containment configuration."""
+
+    mode: Literal["off", "detect", "quarantine"] = "off"
+    sample_rate: int = Field(default=20, ge=1, le=1000)
+    canary_cidrs: list[str] = Field(default_factory=lambda: ["169.254.169.254/32", "fd00:ec2::254/128"], max_length=64)
+    canary_ports: list[int] = Field(default_factory=lambda: [22, 2375, 2376, 2379, 6443, 10250], max_length=256)
+    canary_cidr_hits: int = Field(default=5, ge=1, le=4096)
+    canary_port_hosts: int = Field(default=3, ge=1, le=4096)
+    port_fanout: int = Field(default=16, ge=1, le=4096)
+    ip_fanout: int = Field(default=32, ge=1, le=4096)
+    allow_ingress_ports: list[int] = Field(default_factory=list, max_length=63)
+    webhook: Optional[str] = None
+
+    @field_validator("canary_cidrs")
+    @classmethod
+    def validate_scan_cidrs(cls, values: list[str]) -> list[str]:
+        result = []
+        for value in values:
+            address = ipaddress.ip_interface(value).ip
+            network = ipaddress.ip_network(value, strict=False)
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+                if network.prefixlen < 96:
+                    raise ValueError("mapped canary CIDRs must stay within IPv4")
+                network = ipaddress.ip_network(f"{address.ipv4_mapped}/{network.prefixlen - 96}", strict=False)
+            result.append(str(network))
+        return result
+
+    @field_validator("canary_ports", "allow_ingress_ports")
+    @classmethod
+    def validate_scan_ports(cls, values: list[int]) -> list[int]:
+        if any(port < 1 or port > 65535 for port in values):
+            raise ValueError("scan ports must be in [1,65535]")
+        return values
+
+    @field_validator("webhook")
+    @classmethod
+    def validate_scan_webhook(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            parsed = urlparse(value)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.fragment or "\r" in value or "\n" in value or value != value.strip():
+                raise ValueError("scan webhook requires an http(s) URL without credentials or fragment")
+            _ = parsed.port  # Reject malformed ports before creating workloads.
+        return value
+
+
 class EgressConfig(BaseModel):
+    scan_detection: EgressScanConfig = Field(default_factory=EgressScanConfig)
+
+    @model_validator(mode="after")
+    def validate_scan_mode(self) -> EgressConfig:
+        if self.scan_detection.mode != "off" and self.mode not in (EGRESS_MODE_DNS_NFT, EGRESS_MODE_FORWARD):
+            raise ValueError("scan detection requires egress.mode dns+nft or forward")
+        return self
+
     image: Optional[str] = Field(
         default=None,
         description="Container image for the egress sidecar (used when network policy is requested).",
@@ -1136,9 +1287,21 @@ class EgressConfig(BaseModel):
     mode: Literal[
         EGRESS_MODE_DNS,
         EGRESS_MODE_DNS_NFT,
+        EGRESS_MODE_FORWARD,
     ] = Field(
         default=EGRESS_MODE_DNS,
-        description="Egress enforcement passed to the sidecar as OPENSANDBOX_EGRESS_MODE (dns or dns+nft).",
+        description=(
+            "Egress enforcement passed to the sidecar as OPENSANDBOX_EGRESS_MODE (dns, dns+nft or forward). "
+            "forward (OSEP-0030) attaches egress to every sandbox and relays all outbound TCP to "
+            "[egress.upstream_proxy] via CONNECT; networkPolicy and credentialProxy are rejected."
+        ),
+    )
+    dns_upstreams: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            'Forward mode only: policy-enforcing DNS resolver(s), literal IP with optional :port, injected '
+            "as OPENSANDBOX_EGRESS_DNS_UPSTREAM. REFUSED answers are final and there is no fallback resolver."
+        ),
     )
     disable_ipv6: bool = Field(
         default=DEFAULT_EGRESS_DISABLE_IPV6,
@@ -1187,7 +1350,8 @@ class EgressConfig(BaseModel):
             "on every egress sidecar. Sandboxes created with networkPolicy must "
             "enable transparent MITM (credentialProxy.enabled or env "
             "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true) or creation is rejected. "
-            'Requires mode = "dns+nft".'
+            'Requires mode = "dns+nft", or mode = "forward" where it is the '
+            "gateway every sandbox TCP connection is tunneled to (authorization required)."
         ),
     )
 
@@ -1244,14 +1408,63 @@ class EgressConfig(BaseModel):
             raise ValueError("credential provider names must be unique")
         return self
 
+    @field_validator("dns_upstreams")
+    @classmethod
+    def validate_dns_upstreams(cls, upstreams: Optional[list[str]]) -> Optional[list[str]]:
+        if upstreams is None:
+            return None
+        if not upstreams:
+            raise ValueError("egress.dns_upstreams must list at least one resolver")
+        # Mirror the egress normalizeEnvUpstreamAddr: literal IPs only, so the
+        # resolver address never needs DNS (self-recursion via the redirect).
+        for entry in upstreams:
+            if not _is_literal_ip_upstream(entry.strip()):
+                raise ValueError(
+                    "egress.dns_upstreams entries must be literal IPs with optional "
+                    f"port (e.g. 10.96.0.53 or 10.96.0.53:53 or [fd00::53]:53), got {entry!r}"
+                )
+        return [entry.strip() for entry in upstreams]
+
     @model_validator(mode="after")
     def validate_upstream_proxy_requires_dns_nft(self) -> EgressConfig:
+        if self.mode == EGRESS_MODE_FORWARD:
+            # Forward mode tunnels everything to the gateway and every tunnel
+            # must be authenticated (OSEP-0030 R11).
+            if not self.image:
+                raise ValueError('egress.mode = "forward" requires egress.image')
+            if self.upstream_proxy is None or self.upstream_proxy.authorization is None:
+                raise ValueError(
+                    'egress.mode = "forward" requires egress.upstream_proxy.url and '
+                    "egress.upstream_proxy.authorization"
+                )
+            return self
+        if self.dns_upstreams is not None:
+            raise ValueError('egress.dns_upstreams requires egress.mode = "forward"')
         # The egress sidecar refuses the upstream proxy unless
         # OPENSANDBOX_EGRESS_MODE=dns+nft; fail at config load instead of
         # crash-looping every sidecar.
         if self.upstream_proxy is not None and self.mode != EGRESS_MODE_DNS_NFT:
             raise ValueError('egress.upstream_proxy requires egress.mode = "dns+nft"')
         return self
+
+
+def _is_literal_ip_upstream(value: str) -> bool:
+    """Literal IPv4/IPv6 with optional port; IPv6 with a port must be bracketed."""
+    host, port = value, None
+    if value.startswith("["):
+        inner, sep, rest = value[1:].partition("]")
+        if not sep or (rest and not rest.startswith(":")):
+            return False
+        host, port = inner, (rest[1:] if rest else None)
+    elif value.count(":") == 1:
+        host, port = value.split(":")
+    if port is not None and not (port.isdigit() and 0 < int(port) <= 65535):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 class RuntimeConfig(BaseModel):
@@ -1271,14 +1484,23 @@ class RuntimeConfig(BaseModel):
         min_length=1,
     )
     execd_run_as_init: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Run execd as the sandbox init (OSEP-0018): sets EXECD_INIT in the "
             "sandbox environment so bootstrap.sh execs into execd (--init) and "
             "execd becomes PID 1, reaping children and owning the container "
-            "lifecycle. Defaults to false (classic background-and-wait "
-            "topology); intended to be flipped on after a few releases once "
-            "the init mode is validated in production."
+            "lifecycle. Defaults to true (validated in production since the "
+            "OSEP-0018 opt-in releases); set to false for the classic "
+            "background-and-wait topology."
+        ),
+    )
+    execd_isolation_config: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Path to the operator's isolation TOML inside Docker and Kubernetes pod-based sandboxes; "
+            "templateId/fsb fast-sandbox sandboxes are excluded. When set, the server supplies "
+            "EXECD_ISOLATION_CONFIG and ignores request values for that key."
         ),
     )
 
@@ -1319,7 +1541,6 @@ class SecureRuntimeConfig(BaseModel):
             return self
 
         if self.type == "firecracker":
-            # Firecracker is Kubernetes-only
             if self.k8s_runtime_class is None:
                 raise ValueError(
                     "secure_runtime.k8s_runtime_class is required when secure_runtime.type is 'firecracker'."
@@ -1422,16 +1643,20 @@ class DockerConfig(BaseModel):
     )
     pids_limit: Optional[int] = Field(
         default=4096,
-        ge=1,
-        description="Maximum number of processes allowed per sandbox container. Set to null to disable the limit.",
+        ge=0,
+        description=(
+            "Maximum number of processes allowed per sandbox container. "
+            "Set to 0 to disable the limit (TOML cannot express null)."
+        ),
     )
     sandbox_env: dict[str, str] = Field(
         default_factory=dict,
         description=(
             "Environment variables injected into every sandbox container. Keys from a sandbox "
-            "creation request override same-named keys. Docker-runtime counterpart of the "
-            "Kubernetes pod template: useful for fleet-wide settings such as trusting a private "
-            "CA (e.g. NODE_EXTRA_CA_CERTS) together with sandbox_binds."
+            "creation request override same-named keys. When set, runtime.execd_isolation_config "
+            "takes precedence over both sources for EXECD_ISOLATION_CONFIG. Docker-runtime "
+            "counterpart of the Kubernetes pod template: useful for fleet-wide settings such as "
+            "trusting a private CA (e.g. NODE_EXTRA_CA_CERTS) together with sandbox_binds."
         ),
     )
     sandbox_binds: list[str] = Field(
@@ -1442,6 +1667,13 @@ class DockerConfig(BaseModel):
             "volumes. Useful for mounting a private CA certificate into all sandboxes."
         ),
     )
+
+    @field_validator("pids_limit", mode="after")
+    @classmethod
+    def _zero_disables_pids_limit(cls, value: Optional[int]) -> Optional[int]:
+        # TOML has no null literal, so 0 is the only way to disable the limit
+        # from the config file; None leaves pids_limit unset on the container.
+        return None if value == 0 else value
 
     @field_validator("publish_host")
     @classmethod
@@ -1472,7 +1704,8 @@ class DockerConfig(BaseModel):
                 f"docker.port_range_min ({self.port_range_min}) must be less than "
                 f"docker.port_range_max ({self.port_range_max})."
             )
-        if self.port_range_max - self.port_range_min < 100:
+        # allocate_host_port uses random.randint, which includes both ends.
+        if self.port_range_max - self.port_range_min + 1 < 100:
             raise ValueError(
                 f"Port range ({self.port_range_min}-{self.port_range_max}) is too narrow. "
                 f"Need at least 100 ports for reliable allocation."
@@ -1559,9 +1792,12 @@ class StoreConfig(BaseModel):
 
 
 class TenantsConfig(BaseModel):
-    provider: Literal["file", "http"] = Field(
+    provider: Literal["file", "http", "configmap"] = Field(
         default="file",
-        description="Tenant provider type: 'file' (tenants.toml) or 'http' (remote endpoint).",
+        description=(
+            "Tenant provider type: 'file' (tenants.toml), 'http' (remote endpoint), "
+            "or 'configmap' (labeled ConfigMaps holding key digests in tenant namespaces)."
+        ),
     )
     endpoint: Optional[str] = Field(
         default=None,
@@ -1570,7 +1806,10 @@ class TenantsConfig(BaseModel):
     max_stale_seconds: float = Field(
         default=300.0,
         ge=0,
-        description="Maximum seconds to serve stale cache when HTTP endpoint is unreachable.",
+        description=(
+            "Maximum seconds to serve stale tenant data when the HTTP endpoint or "
+            "the Kubernetes API (configmap provider) is unreachable."
+        ),
     )
     timeout_seconds: float = Field(
         default=5.0,
@@ -1590,6 +1829,18 @@ class TenantsConfig(BaseModel):
     def require_endpoint_for_http(self) -> "TenantsConfig":
         if self.provider == "http" and not self.endpoint:
             raise ValueError("[tenants] endpoint must be set when provider='http'.")
+        return self
+
+    @model_validator(mode="after")
+    def require_min_max_stale_for_configmap(self) -> "TenantsConfig":
+        # The configmap provider measures freshness from the last API server contact,
+        # and a quiet watch only confirms it every max_stale_seconds / 2 (at least 1s),
+        # so shorter windows would reject lookups on a healthy cluster.
+        # HTTP treats 0 as "never serve stale".
+        if self.provider == "configmap" and self.max_stale_seconds < 2:
+            raise ValueError(
+                "[tenants] max_stale_seconds must be at least 2 when provider='configmap'."
+            )
         return self
 
 
@@ -1637,6 +1888,10 @@ class AppConfig(BaseModel):
         description="Persistence backend configuration for server-managed resources.",
     )
     egress: Optional[EgressConfig] = None
+    execd: Optional[ExecdConfig] = Field(
+        default=None,
+        description="Configuration for the in-sandbox execd daemon ([execd]).",
+    )
     secure_runtime: Optional[SecureRuntimeConfig] = Field(
         default=None,
         description="Secure container runtime configuration (gVisor, Kata, Firecracker).",
@@ -1675,7 +1930,44 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     "egress.upstream_proxy.ca_cert_path requires runtime.type = 'docker'"
                 )
+        if self.egress is not None and self.egress.mode == EGRESS_MODE_FORWARD:
+            self._validate_egress_forward_runtime()
+        if (
+            self.execd is not None
+            and self.execd.auth_signing_key_file is not None
+            and self.runtime.type != "kubernetes"
+        ):
+            raise ValueError(
+                "execd.auth_signing_key_file is only supported when runtime.type = 'kubernetes'"
+            )
         return self
+
+    def _validate_egress_forward_runtime(self) -> None:
+        # Forward mode needs the sidecar nftables capture plane (OSEP-0030).
+        # Docker bridge and Kubernetes non-pooled runtimes are supported;
+        # gVisor lacks nftables, and Fast Sandbox is rejected per-request until
+        # its shared-egress data plane lands.
+        if self.runtime.type not in ("docker", "kubernetes"):
+            raise ValueError(
+                f'egress.mode = "forward" is not yet supported with runtime.type = {self.runtime.type!r}'
+            )
+        if self.secure_runtime is not None and self.secure_runtime.type == "gvisor":
+            raise ValueError(
+                'egress.mode = "forward" is not compatible with secure_runtime.type = "gvisor"'
+            )
+        if self.runtime.type == "docker":
+            if (self.docker.network_mode or "").lower() != "bridge":
+                raise ValueError(
+                    'egress.mode = "forward" requires docker.network_mode = "bridge"'
+                )
+            dropped = {
+                cap.strip().upper().removeprefix("CAP_")
+                for cap in (self.docker.drop_capabilities or [])
+            }
+            if "ALL" not in dropped and not ({"NET_ADMIN", "NET_RAW"} <= dropped):
+                raise ValueError(
+                    'egress.mode = "forward" requires docker.drop_capabilities to drop NET_ADMIN and NET_RAW'
+                )
 
 
 _config: AppConfig | None = None
@@ -1754,12 +2046,13 @@ def _apply_secure_access_env_overrides(config: AppConfig) -> None:
             f"'{INGRESS_MODE_GATEWAY}' in the config file."
         )
     keys: list[SecureAccessKey] = []
-    for pair in keys_env.split(","):
+    for index, pair in enumerate(keys_env.split(",")):
         key_id, sep, b64 = pair.partition("=")
         if not sep or not key_id:
+            # Do not echo the entry: it may carry the key material.
             raise ValueError(
                 f"{SECURE_ACCESS_KEYS_ENV_VAR} entries must be in "
-                f"key_id=base64 form, got {pair!r}"
+                f"key_id=base64 form (entry {index} is not)"
             )
         keys.append(SecureAccessKey(key_id=key_id, key=b64))
     config.ingress.secure_access = SecureAccessConfig(
@@ -1829,6 +2122,7 @@ __all__ = [
     "EgressUpstreamProxyConfig",
     "EGRESS_MODE_DNS",
     "EGRESS_MODE_DNS_NFT",
+    "EGRESS_MODE_FORWARD",
     "SecureRuntimeConfig",
     "DEFAULT_CONFIG_PATH",
     "CONFIG_ENV_VAR",

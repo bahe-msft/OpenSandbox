@@ -361,9 +361,7 @@ public class CredentialSubstitution
 /// <summary>
 /// Credential Vault auth rule. <see cref="Type"/> selects one of the five
 /// static kinds (bearer, basic, apiKey, customHeaders, passthrough); leaving
-/// it null selects the typeless exchange form (OSEP-0025), which carries only
-/// a credential reference to an exchange-sourced credential. The egress
-/// rejects shapes mixing the two.
+/// it null selects the typeless exchange form (OSEP-0025).
 /// </summary>
 public class CredentialAuth
 {
@@ -382,6 +380,13 @@ public class CredentialAuth
     [JsonPropertyName("credential")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Credential { get; set; }
+
+    /// <summary>
+    /// Optional buffered request digest. Exchange auth accepts "sha256".
+    /// </summary>
+    [JsonPropertyName("bodyDigest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BodyDigest { get; set; }
 
     /// <summary>
     /// Gets or sets the API key header or query parameter name.
@@ -496,6 +501,13 @@ public class CredentialAuthMetadata
     [JsonPropertyName("credential")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Credential { get; set; }
+
+    /// <summary>
+    /// Configured request digest mode, for exchange auth only.
+    /// </summary>
+    [JsonPropertyName("bodyDigest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BodyDigest { get; set; }
 }
 
 /// <summary>
@@ -1456,6 +1468,27 @@ public class SnapshotStatus
 }
 
 /// <summary>
+/// Known snapshot modes: what a snapshot persists.
+/// </summary>
+public static class SnapshotModes
+{
+    /// <summary>
+    /// The most complete capture the runtime supports: memory and process state on the fast-sandbox
+    /// backend (restoring resumes in place); filesystem-only on Docker and Kubernetes (processes are
+    /// not restored there). This is the server default and what snapshots created before the mode
+    /// field existed report.
+    /// </summary>
+    public const string Full = "full";
+
+    /// <summary>
+    /// Only the writable filesystem. Restoring boots a fresh sandbox from the disk — the entrypoint
+    /// re-runs, and resume moves from milliseconds to seconds. Requires the fast-sandbox backend;
+    /// other backends reject the mode before any capture starts.
+    /// </summary>
+    public const string RootfsOnly = "rootfsOnly";
+}
+
+/// <summary>
 /// Information about a snapshot.
 /// </summary>
 public class SnapshotInfo
@@ -1468,6 +1501,12 @@ public class SnapshotInfo
 
     [JsonPropertyName("name")]
     public string? Name { get; set; }
+
+    /// <summary>
+    /// Artifact class of the snapshot. Snapshots created before this field existed report "full".
+    /// </summary>
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = SnapshotModes.Full;
 
     [JsonPropertyName("status")]
     public required SnapshotStatus Status { get; set; }
@@ -1483,6 +1522,13 @@ public class CreateSnapshotRequest
 {
     [JsonPropertyName("name")]
     public string? Name { get; set; }
+
+    /// <summary>
+    /// What the snapshot persists: see <see cref="SnapshotModes"/>. Leave null to let the server
+    /// apply its default ("full") — the field stays off the wire for servers that predate it.
+    /// </summary>
+    [JsonPropertyName("mode")]
+    public string? Mode { get; set; }
 }
 
 /// <summary>
