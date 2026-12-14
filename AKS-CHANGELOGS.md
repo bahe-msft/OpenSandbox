@@ -24,6 +24,10 @@ This file tracks AKS-specific changes carried by the `aks-dev` branch relative t
 - [`3dca2fe`](https://github.com/opensandbox-group/OpenSandbox/commit/3dca2fe0c633ac80c7accef66b5e17e6e3970c0e) — Synced `upstream/main`, adapted rotating credential providers to transactional vault snapshots, and moved AKS activity and ACR documentation to the new upstream pages.
 - Aligned AKS egress image publishing with upstream's pinned HTTP/2 dependencies and bundled `egress-trace` tool.
 
+## aksdev/20261214
+
+- [#37](https://github.com/bahe-msft/OpenSandbox/pull/37) — Rebuild the `aksdev/20260812` Go images with upstream Go 1.27.5 to fix CVE-2026-111943, without changing component source or release defaults.
+
 ## aksdev/20260918-1
 
 - Fixed AKS image version discovery after the upstream Helm charts moved from `kubernetes/charts/` to `manifests/charts/`.
