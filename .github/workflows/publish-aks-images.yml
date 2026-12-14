@@ -109,7 +109,7 @@ jobs:
 
           component_version() {
             local component="$1"
-            local version=""
+            local version="" chart="" app_version=""
             case "$component" in
               execd)
                 version="$(grep -m1 'execd_image[[:space:]]*=' manifests/charts/server/values.yaml | sed -E 's/.*:([^:"]+)".*/\1/')"
@@ -118,9 +118,11 @@ jobs:
                 version="$(grep -m1 'opensandbox/egress:' manifests/charts/server/values.yaml | sed -E 's/.*:([^:"]+)".*/\1/')"
                 ;;
               ingress)
+                chart=ingress-gateway
                 version="$(awk '/^gateway:/{in_gateway=1} in_gateway && /^[[:space:]]+tag: /{gsub(/"/, "", $2); print $2; exit}' manifests/charts/ingress-gateway/values.yaml)"
                 ;;
               server)
+                chart=server
                 version="$(awk '/^server:/{in_server=1} in_server && /^[[:space:]]+image:/{in_image=1; next} in_image && /^[[:space:]]+tag: /{gsub(/"/, "", $2); print $2; exit}' manifests/charts/server/values.yaml)"
                 ;;
               controller|task-executor)
@@ -136,6 +138,12 @@ jobs:
                 ;;
             esac
 
+            if [[ -z "$version" && -n "$chart" ]]; then
+              app_version="$(awk -F'"' '/^appVersion:/{print $2; exit}' "manifests/charts/${chart}/Chart.yaml")"
+              if [[ -n "$app_version" ]]; then
+                version="release-${app_version}"
+              fi
+            fi
             if [[ -z "$version" ]]; then
               echo "unable to resolve component version for $component" >&2
               return 1
@@ -341,6 +349,7 @@ jobs:
           COPY .build/aks/egress/linux_${TARGETARCH}/egress-trace /opt/opensandbox-egress/egress-trace
           COPY .build/aks/egress/linux_${TARGETARCH}/opensandbox-psat /usr/libexec/opensandbox/credential-providers/opensandbox-psat
           COPY components/egress/scripts/cleanup.sh /opt/opensandbox-egress/cleanup.sh
+          COPY components/egress/third_party /opt/opensandbox-egress/licenses
           RUN chmod 0755 /opt/opensandbox-egress/cleanup.sh \
                       /opt/opensandbox-egress/egress \
                       /opt/opensandbox-egress/supervisor \

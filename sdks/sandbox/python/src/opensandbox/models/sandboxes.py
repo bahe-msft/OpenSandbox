@@ -553,19 +553,24 @@ class CredentialSubstitution(BaseModel):
 class CredentialAuth(BaseModel):
     """Credential Vault auth rule: ``type`` selects one of the five static
     kinds; leaving it unset selects the typeless exchange form (OSEP-0025),
-    which sets only ``credential``."""
+    which sets ``credential`` and can opt into a body digest."""
 
     type: Literal["bearer", "basic", "apiKey", "customHeaders", "passthrough"] | None = (
         None
     )
     credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
     name: str | None = None
     headers: list[CustomHeaderEntry] | None = None
     substitutions: list[CredentialSubstitution] | None = None
 
+    model_config = ConfigDict(populate_by_name=True)
+
     @model_validator(mode="after")
-    def typeless_form_must_only_carry_credential(self) -> "CredentialAuth":
+    def validate_auth_shape(self) -> "CredentialAuth":
         if self.type is not None:
+            if self.body_digest is not None:
+                raise ValueError("body_digest is only supported for typeless exchange auth")
             return self
         if not (self.credential or "").strip():
             raise ValueError(
@@ -618,11 +623,14 @@ class CredentialMetadata(BaseModel):
 
 class CredentialAuthMetadata(BaseModel):
     """Sanitized auth metadata: static kinds carry ``type`` (``name`` for
-    apiKey); the typeless form carries only ``credential``."""
+    apiKey); the typeless form can carry ``credential`` and ``body_digest``."""
 
     type: str | None = None
     name: str | None = None
     credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class CredentialBindingMetadata(BaseModel):
@@ -682,9 +690,6 @@ class CredentialVaultPatchRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
-# ============================================================================
-# Volume Models
-# ============================================================================
 
 # Matches Unix absolute paths (/…) and Windows drive-letter paths (C:\ or C:/).
 # Aligned with server-side pattern in server/opensandbox_server/api/schema.py.
@@ -967,6 +972,16 @@ class SnapshotInfo(BaseModel):
         alias="sandbox_id",
     )
     name: str | None = Field(default=None, description="Optional snapshot name")
+    mode: Literal["full", "rootfsOnly"] = Field(
+        default="full",
+        description=(
+            "Artifact class of the snapshot: 'full' is the runtime's most "
+            "complete capture (memory and process state on fast-sandbox; "
+            "filesystem-only on Docker and Kubernetes), 'rootfsOnly' is the "
+            "writable filesystem only. Snapshots created before this field "
+            "existed report 'full'."
+        ),
+    )
     status: SnapshotStatus = Field(description="Current status of the snapshot")
     created_at: datetime = Field(description="Creation timestamp", alias="created_at")
 
@@ -1032,6 +1047,23 @@ class CreateSnapshotRequest(BaseModel):
     """
 
     name: str | None = Field(default=None, description="Optional snapshot name")
+    mode: Literal["full", "rootfsOnly"] | None = Field(
+        default=None,
+        description=(
+            "What the snapshot persists. 'full' (default) is the most "
+            "complete capture the runtime supports: on the fast-sandbox "
+            "backend that includes memory and process state (restoring "
+            "resumes in place); Docker and Kubernetes snapshots capture the "
+            "filesystem only and do not restore running processes. "
+            "'rootfsOnly' captures only the writable filesystem; restoring "
+            "boots a fresh sandbox from the disk, so the entrypoint re-runs "
+            "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
+            "requires the fast-sandbox backend; other backends reject it "
+            "before any capture starts, and an unqualified fast-sandbox "
+            "node fails the snapshot instead of silently producing a "
+            "full artifact."
+        ),
+    )
 
 
 class SandboxRenewResponse(BaseModel):
@@ -1225,6 +1257,18 @@ class SandboxMetrics(BaseModel):
     )
     timestamp: int = Field(
         description="Timestamp of metric collection (Unix epoch milliseconds)"
+    )
+    cpu_nr_throttled: int | None = Field(
+        default=None, description="Sandbox base throttled periods since the allocation baseline"
+    )
+    cpu_throttled_usec: int | None = Field(
+        default=None, description="Sandbox base throttled time in microseconds since the allocation baseline"
+    )
+    workload_cpu_nr_throttled: int | None = Field(
+        default=None, description="Workload throttled periods since the allocation baseline"
+    )
+    workload_cpu_throttled_usec: int | None = Field(
+        default=None, description="Workload throttled time in microseconds since the allocation baseline"
     )
 
     model_config = ConfigDict(populate_by_name=True)

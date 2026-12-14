@@ -22,8 +22,9 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
+from opensandbox._httpx import aclose_services
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
@@ -100,24 +101,10 @@ async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
 
 class Sandbox:
     """
-    Main entrypoint for the Open Sandbox SDK providing secure, isolated execution environments.
-
-    This class provides a comprehensive interface for interacting with containerized sandbox
-    environments, combining lifecycle management with high-level operations for file system
-    access, command execution, and real-time monitoring.
+    Sandbox lifecycle, filesystem, command execution, and monitoring.
 
     Custom health checks and transports must not block the event loop. Readiness
     timeout requests cancellation, but custom code that suppresses it may continue.
-
-    Key Features:
-
-    - **Secure Isolation**: Complete Linux OS access in isolated containers
-    - **File System Operations**: Create, read, update, delete files and directories
-    - **Multi-language Execution**: Support for Python, Java, Bash, and other languages
-    - **Real-time Command Execution**: Streaming output with timeout handling
-    - **Resource Management**: CPU, memory, and storage constraints
-    - **Lifecycle Management**: Create, pause, resume, terminate operations
-    - **Health Monitoring**: Automatic readiness detection and status tracking
 
     Usage Example:
 
@@ -210,11 +197,6 @@ class Sandbox:
 
     @property
     def files(self) -> Filesystem:
-        """
-        Provides access to file system operations within the sandbox.
-
-        Allows writing, reading, listing, and deleting files and directories.
-        """
         return self._filesystem_service
 
     def files_with_identity(self, uid: int, gid: int) -> Filesystem:
@@ -233,20 +215,10 @@ class Sandbox:
 
     @property
     def commands(self) -> Commands:
-        """
-        Provides access to command execution operations.
-
-        Allows running shell commands, capturing output, and managing processes.
-        """
         return self._command_service
 
     @property
     def metrics(self) -> Metrics:
-        """
-        Provides access to sandbox metrics and monitoring.
-
-        Allows retrieving resource usage statistics (CPU, memory) and other performance metrics.
-        """
         return self._metrics_service
 
     @property
@@ -265,9 +237,6 @@ class Sandbox:
 
     @property
     def diagnostics(self) -> Diagnostics:
-        """
-        Provides access to sandbox diagnostic log and event descriptors.
-        """
         return self._diagnostics_service
 
     @property
@@ -390,10 +359,20 @@ class Sandbox:
         """
         return await self._sandbox_service.patch_sandbox_metadata(self.id, patch)
 
-    async def create_snapshot(self, name: str | None = None) -> SnapshotInfo:
-        """Create a persistent snapshot from this sandbox."""
+    async def create_snapshot(
+        self,
+        name: str | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+    ) -> SnapshotInfo:
+        """Create a persistent snapshot from this sandbox.
+
+        ``mode`` selects what the snapshot persists: ``"full"`` (default)
+        also captures memory and process state; ``"rootfsOnly"`` keeps only
+        the writable filesystem — restoring boots a fresh sandbox, re-runs
+        the entrypoint, and requires the fast-sandbox backend.
+        """
         return await self._sandbox_service.create_snapshot(
-            self.id, CreateSnapshotRequest(name=name)
+            self.id, CreateSnapshotRequest(name=name, mode=mode)
         )
 
     async def get_egress_policy(self) -> NetworkPolicy:
@@ -403,27 +382,11 @@ class Sandbox:
         return await self._egress_service.get_policy()
 
     async def patch_egress_rules(self, rules: list[NetworkRule]) -> None:
-        """
-        Patch egress rules for this sandbox using sidecar merge semantics.
-
-        Rules in this patch payload take priority over existing rules with the
-        same target. Existing rules for other targets remain unchanged. Within a
-        single patch payload, the first rule for a target wins.
-
-        This operation does not replace the entire policy and does not change
-        the current defaultAction.
-        """
+        """Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays."""
         await self._egress_service.patch_rules(rules)
 
     async def delete_egress_rules(self, targets: list[str]) -> None:
-        """
-        Delete egress rules for this sandbox by target.
-
-        Each entry is a FQDN or wildcard domain. Matching rules are removed
-        from the currently enforced policy. Targets not present in the policy
-        are silently ignored (idempotent). The current defaultAction is
-        preserved.
-        """
+        """Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged."""
         await self._egress_service.delete_rules(targets)
 
     async def pause(self) -> None:
@@ -467,12 +430,28 @@ class Sandbox:
         issues in context manager cleanup.
         """
         try:
-            await self._connection_config.close_transport_if_owned()
-            logger.debug(f"Closed resources for sandbox {self.id}")
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+            await aclose_services(
+                (
+                    self._sandbox_service,
+                    self._filesystem_service,
+                    self._command_service,
+                    self._health_service,
+                    self._metrics_service,
+                    self._egress_service,
+                    self._diagnostics_service,
+                    self._isolated_service,
+                ),
+                log=logger,
+                context=f"sandbox {self.id}",
             )
+        finally:
+            try:
+                await self._connection_config.close_transport_if_owned()
+                logger.debug(f"Closed resources for sandbox {self.id}")
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+                )
 
     async def destroy(self) -> None:
         """
@@ -556,6 +535,7 @@ class Sandbox:
         env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         resource: dict[str, str] | None = None,
+        inherit_snapshot_resources: bool = False,
         resource_requests: dict[str, str] | None = None,
         platform: PlatformSpec | None = None,
         network_policy: NetworkPolicy | None = None,
@@ -600,19 +580,27 @@ class Sandbox:
         Raises:
             SandboxException: if sandbox creation or initialization fails
         """
-        if (image is None) == (snapshot_id is None):
+        extensions = extensions or {}
+        if extensions.get("poolRef", "").strip():
+            if (snapshot_id or "").strip():
+                raise InvalidArgumentException("snapshot_id cannot be used together with extensions.poolRef")
+            snapshot_id = None
+        elif (image is None) == (snapshot_id is None):
             raise InvalidArgumentException(
-                "Exactly one of image or snapshot_id must be specified"
+                "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
+        if inherit_snapshot_resources and not snapshot_id:
+            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
         config = (connection_config or ConnectionConfig()).with_transport_if_missing()
-        entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
         env = env or {}
         metadata = metadata or {}
-        resource = resource or {"cpu": "1", "memory": "2Gi"}
-        extensions = extensions or {}
+        if image is not None:
+            entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
+        if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
+            resource = resource or {"cpu": "1", "memory": "2Gi"}
 
         if isinstance(image, str):
             image = SandboxImageSpec(image=image)
@@ -731,6 +719,54 @@ class Sandbox:
         )
 
     @classmethod
+    def _assemble(
+        cls,
+        *,
+        sandbox_id: str,
+        factory: AdapterFactory,
+        sandbox_service: Sandboxes,
+        execd_endpoint: SandboxEndpoint,
+        egress_service: Egress,
+        connection_config: ConnectionConfig,
+        custom_health_check: Callable[["Sandbox"], Awaitable[bool]] | None,
+        origin: str,
+        created_services: list[object],
+    ) -> "Sandbox":
+        def track(service: Any) -> Any:
+            created_services.append(service)
+            return service
+
+        return cls(
+            sandbox_id=sandbox_id,
+            sandbox_service=sandbox_service,
+            filesystem_service=track(factory.create_filesystem_service(execd_endpoint)),
+            command_service=track(factory.create_command_service(execd_endpoint)),
+            health_service=track(factory.create_health_service(execd_endpoint)),
+            metrics_service=track(factory.create_metrics_service(execd_endpoint)),
+            egress_service=egress_service,
+            diagnostics_service=track(factory.create_diagnostics_service()),
+            isolated_service=track(
+                factory.create_isolated_session_service(execd_endpoint)
+            ),
+            connection_config=connection_config,
+            custom_health_check=custom_health_check,
+            origin=origin,
+        )
+
+    @staticmethod
+    async def _cleanup_failed_init(
+        sandbox: "Sandbox | None",
+        services: list[object],
+        config: ConnectionConfig,
+        context: str,
+    ) -> None:
+        if sandbox is not None:
+            await sandbox.close()
+        else:
+            await aclose_services(services, log=logger, context=context)
+            await config.close_transport_if_owned()
+
+    @classmethod
     async def _launch(
         cls,
         *,
@@ -748,10 +784,13 @@ class Sandbox:
         factory = AdapterFactory(config)
         sandbox_id: str | None = None
         sandbox_service: Sandboxes | None = None
+        sandbox: Sandbox | None = None
+        created_services: list[object] = []
         create_started = time.monotonic()
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             response = await create_call(sandbox_service)
             sandbox_id = response.id
 
@@ -766,6 +805,7 @@ class Sandbox:
                     )
                 )
                 egress_service = factory.create_network_policy_service(response.id)
+                created_services.append(egress_service)
             else:
                 execd_endpoint, egress_endpoint = await _gather_fail_fast(
                     budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
@@ -793,22 +833,18 @@ class Sandbox:
                     )
                 else:
                     egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=response.id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -848,14 +884,19 @@ class Sandbox:
                         exc_info=cleanup_ex,
                     )
 
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox,
+                created_services,
+                config,
+                f"sandbox {sandbox_id or 'uninitialized'}",
+            )
             if isinstance(e, asyncio.CancelledError):
                 raise
             if isinstance(e, SandboxException):
                 raise
             if not isinstance(e, Exception):
                 raise
-            logger.error("Unexpected exception during sandbox creation", exc_info=e)
+            logger.debug("Unexpected exception during sandbox creation", exc_info=e)
             raise SandboxInternalException(
                 f"Internal exception when creating sandbox: {e}"
             ) from e
@@ -896,9 +937,12 @@ class Sandbox:
 
         logger.info(f"Connecting to sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
+        sandbox: Sandbox | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             budget = ReadinessBudget(connect_timeout, health_check_polling_interval)
             execd_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
                 sandbox_id, DEFAULT_EXECD_PORT, config.use_server_proxy
@@ -914,22 +958,18 @@ class Sandbox:
                     sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                 ))
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -942,10 +982,12 @@ class Sandbox:
             logger.info(f"Connected to sandbox {sandbox_id}")
             return sandbox
         except BaseException as e:
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
-            logger.error("Unexpected exception during sandbox connection", exc_info=e)
+            logger.debug("Unexpected exception during sandbox connection", exc_info=e)
             raise SandboxInternalException(f"Failed to connect to sandbox: {e}") from e
 
     @classmethod
@@ -982,9 +1024,12 @@ class Sandbox:
 
         logger.info(f"Resuming sandbox: {sandbox_id}")
         factory = AdapterFactory(config)
+        sandbox: Sandbox | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             await sandbox_service.resume_sandbox(sandbox_id)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
@@ -1002,22 +1047,18 @@ class Sandbox:
                     sandbox_id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                 ))
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -1029,10 +1070,12 @@ class Sandbox:
 
             return sandbox
         except BaseException as e:
-            await config.close_transport_if_owned()
+            await cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
-            logger.error("Unexpected exception during sandbox resume", exc_info=e)
+            logger.debug("Unexpected exception during sandbox resume", exc_info=e)
             raise SandboxInternalException(f"Failed to resume sandbox: {e}") from e
 
     async def __aenter__(self) -> "Sandbox":

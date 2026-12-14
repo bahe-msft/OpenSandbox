@@ -33,11 +33,7 @@ _DURATION_RE = re.compile(
 
 
 def parse_duration(value: str) -> timedelta:
-    """Parse a human-friendly duration string into a ``timedelta``.
-
-    Supported formats: ``10m``, ``1h30m``, ``90s``, ``2h``, ``1h30m45s``.
-    A plain integer is treated as seconds.
-    """
+    """Parse ``10m``, ``1h30m``, ``90s``, etc.; a plain integer is seconds."""
     value = value.strip()
     if not value:
         raise click.BadParameter("Duration cannot be empty")
@@ -64,10 +60,7 @@ def parse_duration(value: str) -> timedelta:
 
 
 def parse_nullable_duration(value: str) -> timedelta | None:
-    """Parse a duration string or the literal ``none``.
-
-    ``none`` means no automatic timeout / manual cleanup mode.
-    """
+    """Parse a duration string, or return None for ``none`` (manual cleanup)."""
     normalized = value.strip().lower()
     if normalized == "none":
         return None
@@ -86,12 +79,8 @@ class DurationType(click.ParamType):
             return value
         try:
             return parse_duration(value)
-        except click.BadParameter:
-            self.fail(
-                f"Invalid duration '{value}'. Use format like 10m, 1h30m, 90s.",
-                param,
-                ctx,
-            )
+        except click.BadParameter as exc:
+            self.fail(exc.format_message(), param, ctx)
 
 
 DURATION = DurationType()
@@ -116,22 +105,23 @@ class KeyValueType(click.ParamType):
 KEY_VALUE = KeyValueType()
 
 
-def load_json_object(path: str) -> dict:
-    """Load a JSON object from a file, with CLI-friendly errors."""
+def load_json_file(path: str, kind: str = "request file") -> object:
+    """Load JSON from a file, with CLI-friendly errors naming ``kind``."""
     try:
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+            return json.load(f)
     except json.JSONDecodeError as exc:
-        raise click.ClickException(
-            f"Invalid JSON in request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Invalid JSON in {kind} '{path}': {exc}") from exc
     except (OSError, UnicodeError) as exc:
-        raise click.ClickException(
-            f"Cannot read request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Cannot read {kind} '{path}': {exc}") from exc
+
+
+def load_json_object(path: str, kind: str = "request file") -> dict:
+    """Load a JSON object from a file, with CLI-friendly errors."""
+    data = load_json_file(path, kind)
     if not isinstance(data, dict):
         raise click.ClickException(
-            f"Request file '{path}' must contain a JSON object."
+            f"{kind[:1].upper()}{kind[1:]} '{path}' must contain a JSON object."
         )
     return data
 
@@ -193,7 +183,6 @@ def handle_errors(fn):  # type: ignore[no-untyped-def]
         except (click.exceptions.Exit, click.ClickException):
             raise
         except Exception as exc:
-            # Import here to avoid circular imports at module level
             from opensandbox.exceptions import SandboxException
 
             ctx = click.get_current_context(silent=True)

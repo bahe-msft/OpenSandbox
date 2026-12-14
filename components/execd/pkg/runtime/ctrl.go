@@ -18,13 +18,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/alibaba/opensandbox/execd/pkg/activity"
-	"github.com/alibaba/opensandbox/execd/pkg/jupyter"
+	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 )
 
 // kernelWaitingBackoff retries about once a second for five minutes while
@@ -50,15 +51,37 @@ type Controller struct {
 	ptySessionMap           sync.Map // map[sessionID]*ptySession
 	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
 	db                      *sql.DB
-	dbOnce                  sync.Once
 	activity                *activity.Tracker
+	dbMu                    sync.Mutex
+}
+
+type jupyterKernelClient interface {
+	IsConnected() bool
+	ConnectToKernel(kernelID string) error
+	DisconnectFromKernel()
+	ExecuteCodeStream(kernelID, code string, resultChan chan *execute.ExecutionResult) error
+	InterruptKernel(kernelID string) error
+	DeleteSession(sessionID string) error
 }
 
 type jupyterKernel struct {
 	mu       sync.Mutex
+	closeMu  sync.Mutex
+	inUse    bool
+	deleted  bool
 	kernelID string
-	client   *jupyter.Client
+	client   jupyterKernelClient
 	language Language
+}
+
+func (k *jupyterKernel) markDeletedAndDisconnect() {
+	k.closeMu.Lock()
+	k.deleted = true
+	busy := k.inUse
+	k.closeMu.Unlock()
+	if !busy && k.client != nil {
+		k.client.DisconnectFromKernel()
+	}
 }
 
 type commandKernel struct {
@@ -72,6 +95,9 @@ type commandKernel struct {
 	running      bool
 	isBackground bool
 	content      string
+	// process is the started command. Only Windows sets it, so that killPid
+	// can use the original handle instead of looking up the PID again.
+	process *os.Process
 }
 
 func NewController(baseURL, token string, trackers ...*activity.Tracker) *Controller {

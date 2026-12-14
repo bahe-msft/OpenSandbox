@@ -63,6 +63,32 @@ type vaultFileStore interface {
 	Delete() (policy.FileMutationState, error)
 }
 
+// snapshotAwareFileStore is an optional extension implemented by
+// policy.AtomicPolicyFile that reuses an already-captured pre-commit snapshot
+// instead of re-reading the file from disk during SaveRaw.
+type snapshotAwareFileStore interface {
+	SaveRawWithSnapshot(data []byte, current *policy.PolicyFileSnapshot) (policy.FileMutationState, error)
+}
+
+type snapshotReuseFileStore struct {
+	vaultFileStore
+	before *policy.PolicyFileSnapshot
+}
+
+func (s snapshotReuseFileStore) SaveRaw(data []byte) (policy.FileMutationState, error) {
+	if aware, ok := s.vaultFileStore.(snapshotAwareFileStore); ok {
+		return aware.SaveRawWithSnapshot(data, s.before)
+	}
+	return s.vaultFileStore.SaveRaw(data)
+}
+
+func wrapSnapshotReuse(fs vaultFileStore, before *policy.PolicyFileSnapshot) vaultFileStore {
+	if _, ok := fs.(snapshotAwareFileStore); !ok || before == nil {
+		return fs
+	}
+	return snapshotReuseFileStore{vaultFileStore: fs, before: before}
+}
+
 // vaultPersistence owns the per-subject vault files: <dir>/<sandboxUid>.json,
 // with lazily constructed, cached file stores.
 type vaultPersistence struct {
@@ -417,17 +443,16 @@ func (s *fastSandboxPolicyServer) vaultPurgeFailureStatusLocked(subj subject.Sub
 	return status
 }
 
-// persistVaultCandidateLocked runs the commit protocol; callers hold s.mu for
-// the whole operation, which serializes per-subject writers. persist performs
-// the durable effect and returns its three-state classification; apply
-// commits the prepared candidate and must leave the store untouched on
-// failure (a failed apply only needs the file rolled back).
-func (s *fastSandboxPolicyServer) persistVaultCandidateLocked(
+// persistVaultCandidate runs the durable persist → apply → rollback protocol
+// without requiring s.mu; callers hold the subject commit lock and acquire
+// s.mu inside apply for in-memory state publication.
+func (s *fastSandboxPolicyServer) persistVaultCandidate(
+	vf *vaultPersistence,
 	subj subject.Subject,
 	persist func(vaultFileStore) (policy.FileMutationState, error),
 	apply func() error,
 ) error {
-	fs, err := s.vaultFiles.storeFor(subj)
+	fs, err := vf.storeFor(subj)
 	if err != nil {
 		return fmt.Errorf("vault file store unavailable: %w", err)
 	}
@@ -435,7 +460,7 @@ func (s *fastSandboxPolicyServer) persistVaultCandidateLocked(
 	if err != nil {
 		return fmt.Errorf("vault file snapshot: %w", err)
 	}
-	state, err := persist(fs)
+	state, err := persist(wrapSnapshotReuse(fs, before))
 	switch {
 	case err == nil && state == policy.FileCommitted:
 		// Rename + parent-dir fsync done.
@@ -470,6 +495,19 @@ func (s *fastSandboxPolicyServer) persistVaultCandidateLocked(
 			return fmt.Errorf("vault apply failed (%v) and restore failed (%v)", applyErr, restoreErr)
 		}
 		return fmt.Errorf("vault apply: %w", applyErr)
+	}
+	return nil
+}
+
+// persistVaultCandidateLocked runs the commit protocol for callers that still
+// hold s.mu across the transaction.
+func (s *fastSandboxPolicyServer) persistVaultCandidateLocked(
+	subj subject.Subject,
+	persist func(vaultFileStore) (policy.FileMutationState, error),
+	apply func() error,
+) error {
+	if err := s.persistVaultCandidate(s.vaultFiles, subj, persist, apply); err != nil {
+		return err
 	}
 	// Durable AND applied: a degraded vault recovers here.
 	s.clearVaultDegradedLocked(subj)
@@ -506,7 +544,7 @@ func (s *fastSandboxPolicyServer) vaultRecoveryActive() bool {
 func (s *fastSandboxPolicyServer) clearVaultDegradedLocked(subj subject.Subject) {
 	if e, ok := s.vaults[subj]; ok {
 		e.degraded = ""
-		s.vaults[subj] = e
+		s.setSubjectVaultEntryLocked(subj, e)
 	}
 }
 
@@ -576,7 +614,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence {
-				s.vaults[subj] = vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"}
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
 			}
 			s.mu.Unlock()
 			return
@@ -585,7 +623,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence || !entry.v2Verified {
-				s.vaults[subj] = vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"}
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
 			}
 			s.mu.Unlock()
 			return
@@ -603,7 +641,6 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			protectedBefore = e.vaultStateProtected
 			previousMeta = e.fileMeta
 		}
-		delete(s.vaults, subj)
 	}
 	entry := vaultEntry{
 		store: credentialvault.NewSubjectStore(), fence: fence,
@@ -613,7 +650,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	if err != nil {
 		entry.degraded = fmt.Sprintf("vault file store unavailable: %v", err)
 		entry.vaultStateUnknown = true
-		s.vaults[subj] = entry
+		s.setSubjectVaultEntryLocked(subj, entry)
 		log.Warnf("subject %s: %s", subj, entry.degraded)
 		return
 	}
@@ -725,7 +762,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		entry.sealed = true
 		log.Infof("subject %s: seal restored from marker (exported bundle pending)", subj)
 	}
-	s.vaults[subj] = entry
+	s.setSubjectVaultEntryLocked(subj, entry)
 }
 
 // quarantineVaultFile unlinks a file that can never load again. Best effort:

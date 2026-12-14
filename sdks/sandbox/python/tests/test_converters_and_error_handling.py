@@ -642,6 +642,45 @@ def test_filesystem_and_metrics_converters() -> None:
     assert m.cpu_used_percentage == 2.0
 
 
+@pytest.mark.parametrize(
+    "counters",
+    [
+        {},
+        {"cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 0, "workload_cpu_throttled_usec": 0},
+        {
+            "cpu_nr_throttled": 7,
+            "cpu_throttled_usec": 900,
+            "workload_cpu_nr_throttled": 11,
+            "workload_cpu_throttled_usec": 2800,
+        },
+    ],
+)
+def test_metrics_converter_preserves_optional_throttling_counters(counters: dict[str, int]) -> None:
+    from opensandbox.api.execd.models import Metrics
+
+    raw = {
+        "cpu_count": 1.0,
+        "cpu_used_pct": 2.0,
+        "mem_total_mib": 3.0,
+        "mem_used_mib": 4.0,
+        "timestamp": 5,
+        **counters,
+    }
+    api_metrics = Metrics.from_dict(raw)
+    assert api_metrics.to_dict() == raw
+    metric = MetricsModelConverter.to_sandbox_metrics(api_metrics)
+    assert metric.cpu_used_percentage == 2.0
+    assert {
+        "cpu_nr_throttled": metric.cpu_nr_throttled,
+        "cpu_throttled_usec": metric.cpu_throttled_usec,
+        "workload_cpu_nr_throttled": metric.workload_cpu_nr_throttled,
+        "workload_cpu_throttled_usec": metric.workload_cpu_throttled_usec,
+    } == {
+        field: counters.get(field)
+        for field in ("cpu_nr_throttled", "cpu_throttled_usec", "workload_cpu_nr_throttled", "workload_cpu_throttled_usec")
+    }
+
+
 def test_sandbox_model_converter_to_api_create_request_and_renew_tz() -> None:
     from datetime import timezone
 
@@ -861,6 +900,48 @@ def test_sandbox_model_converter_snapshot_restore_request() -> None:
     assert dumped["snapshotId"] == "snap-123"
     assert "image" not in dumped
     assert "entrypoint" not in dumped
+
+
+def test_create_snapshot_request_mode_mapping() -> None:
+    from opensandbox.models.sandboxes import CreateSnapshotRequest
+
+    full = SandboxModelConverter.to_api_create_snapshot_request(
+        CreateSnapshotRequest(name="full-snap")
+    )
+    rootfs_only = SandboxModelConverter.to_api_create_snapshot_request(
+        CreateSnapshotRequest(name="workspace-state", mode="rootfsOnly")
+    )
+
+    assert "mode" not in full.to_dict()
+    assert rootfs_only.to_dict()["mode"] == "rootfsOnly"
+
+
+def test_snapshot_info_mode_reads_unset_as_full() -> None:
+    from datetime import datetime, timezone
+
+    from opensandbox.api.lifecycle.models.snapshot import Snapshot
+    from opensandbox.api.lifecycle.models.snapshot_status import SnapshotStatus
+    from opensandbox.api.lifecycle.types import UNSET
+
+    def _api_snapshot(mode):
+        return Snapshot(
+            id="snap-1",
+            sandbox_id="sbx-1",
+            name="workspace-state",
+            status=SnapshotStatus(state="Ready"),
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            mode=mode,
+        )
+
+    legacy = SandboxModelConverter.to_snapshot_info(_api_snapshot(UNSET))
+    rootfs_only = SandboxModelConverter.to_snapshot_info(
+        _api_snapshot("rootfsOnly")
+    )
+
+    assert legacy.mode == "full"
+    assert rootfs_only.mode == "rootfsOnly"
+    assert isinstance(rootfs_only.mode, str)
+
 
 def test_sandbox_model_converter_to_api_volume_skips_unset_fields() -> None:
     from opensandbox.api.lifecycle.types import UNSET

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
+    CreateSandboxResponse,
     CreateSnapshotRequest,
     CredentialProxyConfig,
     Host,
@@ -40,6 +41,10 @@ from opensandbox_server.api.schema import (
     Volume,
 )
 from opensandbox_server.constants import OPENSANDBOX_LIFECYCLE
+
+
+def test_create_response_schema_requires_entrypoint():
+    assert "entrypoint" in CreateSandboxResponse.model_json_schema(mode="serialization")["required"]
 
 
 class TestSandboxLifecycle:
@@ -845,10 +850,8 @@ class TestCreateSandboxRequestWithVolumes:
 
 
 class TestCreateSandboxRequestPoolMode:
-    """Tests for pool mode (extensions.poolRef) validation."""
 
     def test_pool_mode_accepts_only_pool_ref(self):
-        """Happy path: poolRef only, no image/entrypoint/resourceLimits required."""
         request = CreateSandboxRequest(
             extensions={"poolRef": "my-pool"},
         )
@@ -858,7 +861,6 @@ class TestCreateSandboxRequestPoolMode:
         assert request.extensions["poolRef"] == "my-pool"
 
     def test_pool_mode_accepts_pool_ref_with_optional_fields(self):
-        """poolRef with optional env/metadata/timeout should be valid."""
         request = CreateSandboxRequest(
             extensions={"poolRef": "my-pool"},
             env={"KEY": "value"},
@@ -895,7 +897,6 @@ class TestCreateSandboxRequestPoolMode:
         assert request.network_policy is not None
 
     def test_resource_limits_required_without_pool_ref(self):
-        """Without poolRef, resourceLimits is still required (image mode)."""
         with pytest.raises(ValidationError):
             CreateSandboxRequest(
                 image=ImageSpec(uri="python:3.11"),

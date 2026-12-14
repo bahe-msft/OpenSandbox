@@ -106,14 +106,17 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 		return http.StatusOK, nil
 	}
 
-	// Phase 1: guards + consistent source image.
+	// Phase 1: guards + consistent source image, serialized with vault commits.
+	unlockCommit := s.lockSubjectCommit(subj)
 	s.mu.Lock()
 	snap, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
 	if err != nil {
 		s.mu.Unlock()
+		unlockCommit()
 		return status, err
 	}
 	s.mu.Unlock()
+	unlockCommit()
 
 	// Phase 2: no lock held across the driver-owned write.
 	if snap.Exists() {
@@ -130,6 +133,8 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	// Phase 3: re-check + seal; the fence is re-read fresh so a rebind
 	// during the copy fails the export.
 	regFence, registered = s.reg.Fence(subj)
+	unlockCommit = s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	live, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
@@ -173,7 +178,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	s.vaultForLocked(subj, fence)
 	e := s.vaults[subj]
 	e.sealed = true
-	s.vaults[subj] = e
+	s.setSubjectVaultEntryLocked(subj, e)
 	if snap.Exists() {
 		log.Infof("subject %s: vault exported to snapshot bundle, subject sealed", subj)
 	} else {
@@ -301,8 +306,8 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if s.subjectRebinding(subj) {
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
-	s.policyCommitMu.Lock()
-	defer s.policyCommitMu.Unlock()
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
 	validation := s.vaultValidationPolicy(subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -383,6 +388,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		return status, errors.New("vault import persistence failure")
 	}
 	if registered {
+		s.recordSubjectSnapshotLocked(subj, fence)
 		log.Infof("subject %s: vault imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
 			subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	} else {
@@ -413,7 +419,7 @@ func (s *fastSandboxPolicyServer) installImportedVaultLocked(subj subject.Subjec
 		return err
 	}
 	entry.sealed = false
-	s.vaults[subj] = entry
+	s.setSubjectVaultEntryLocked(subj, entry)
 	return nil
 }
 

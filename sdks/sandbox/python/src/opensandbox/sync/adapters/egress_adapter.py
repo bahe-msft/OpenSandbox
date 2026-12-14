@@ -22,7 +22,10 @@ from urllib.parse import quote
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
@@ -124,10 +127,14 @@ class EgressAdapterSync(EgressSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _request_json(
         self,
@@ -164,7 +171,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to create credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -179,7 +186,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -210,7 +217,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialVaultState.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to patch credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -224,7 +231,7 @@ class EgressAdapterSync(EgressSync):
                 operation="Delete credential vault",
             )
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to delete credential vault via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -239,7 +246,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialListResponse.model_validate(payload).credentials
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to list credential vault credentials via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -254,7 +261,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialMetadata.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault credential via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -269,7 +276,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialBindingListResponse.model_validate(payload).bindings
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to list credential vault bindings via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -284,7 +291,7 @@ class EgressAdapterSync(EgressSync):
             )
             return CredentialBindingMetadata.model_validate(payload)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get credential vault binding via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -313,7 +320,7 @@ class EgressAdapterSync(EgressSync):
                 raise TypeError(f"Expected NetworkPolicy, got {type(policy).__name__}")
             return NetworkPolicy.model_validate(policy.to_dict())
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get egress policy from endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -344,7 +351,7 @@ class EgressAdapterSync(EgressSync):
             )
             handle_api_error(response_obj, "Patch egress rules")
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to patch egress policy via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )
@@ -360,7 +367,7 @@ class EgressAdapterSync(EgressSync):
             )
             handle_api_error(response_obj, "Delete egress rules")
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to delete egress rules via endpoint {self.endpoint.endpoint}",
                 exc_info=e,
             )

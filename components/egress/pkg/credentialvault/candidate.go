@@ -401,7 +401,7 @@ func renderActiveSnapshot(
 			snapshot.Bindings = append(snapshot.Bindings, ActiveBinding{
 				Name: binding.Name, Match: binding.Match, Headers: []InjectionHeader{},
 				Substitutions: &[]InjectionSubstitution{},
-				Exchange:      &ExchangeRef{Credential: binding.Auth.Credential},
+				Exchange:      &ExchangeRef{Credential: binding.Auth.Credential, BodyDigest: binding.Auth.BodyDigest},
 			})
 			continue
 		}
@@ -484,7 +484,8 @@ func cloneActiveSnapshot(snapshot ActiveSnapshot) ActiveSnapshot {
 			rendered.Substitutions = &subs
 		}
 		if binding.Exchange != nil {
-			rendered.Exchange = &ExchangeRef{Credential: binding.Exchange.Credential}
+			exchange := *binding.Exchange
+			rendered.Exchange = &exchange
 		}
 		clone.Bindings[i] = rendered
 	}
@@ -523,6 +524,7 @@ func cloneAuth(auth Auth) Auth {
 	clone := Auth{
 		Type:          auth.Type,
 		Credential:    auth.Credential,
+		BodyDigest:    auth.BodyDigest,
 		Name:          auth.Name,
 		Headers:       append([]CustomHeaderEntry(nil), auth.Headers...),
 		Substitutions: make([]Substitution, len(auth.Substitutions)),

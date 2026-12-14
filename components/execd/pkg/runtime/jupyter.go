@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -75,7 +76,8 @@ func (c *Controller) runJupyter(ctx context.Context, request *ExecuteCodeRequest
 	return c.runJupyterCode(ctx, kernel, request)
 }
 
-// runJupyterCode streams execution results for a single kernel.
+// runJupyterCode streams execution results for a single kernel, reusing the
+// context's persistent kernel websocket across requests.
 //
 //nolint:gocognit // complex due to hook handling; refactor later
 func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, request *ExecuteCodeRequest) error {
@@ -84,16 +86,28 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 	}
 	defer kernel.mu.Unlock()
 
-	err := kernel.client.ConnectToKernel(kernel.kernelID)
-	if err != nil {
-		return err
+	kernel.closeMu.Lock()
+	if kernel.deleted {
+		kernel.closeMu.Unlock()
+		return ErrContextNotFound
 	}
-	defer kernel.client.DisconnectFromKernel()
+	kernel.inUse = true
+	kernel.closeMu.Unlock()
 
-	results := make(chan *execute.ExecutionResult, 10)
+	disconnect := false
+	defer func() {
+		kernel.closeMu.Lock()
+		shouldDisconnect := disconnect || kernel.deleted
+		kernel.inUse = false
+		kernel.closeMu.Unlock()
+		if shouldDisconnect {
+			kernel.client.DisconnectFromKernel()
+		}
+	}()
 
-	err = kernel.client.ExecuteCodeStream(kernel.kernelID, request.Code, results)
+	results, err := c.startJupyterExecution(kernel, request.Code)
 	if err != nil {
+		disconnect = true
 		return err
 	}
 
@@ -106,6 +120,7 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 			dispatchExecutionResultHooks(request, result)
 
 		case <-ctx.Done():
+			disconnect = true
 			log.Warn("jupyter: context cancelled; interrupting kernel")
 			err = kernel.client.InterruptKernel(kernel.kernelID)
 			if err != nil {
@@ -121,6 +136,38 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 	}
 }
 
+// startJupyterExecution reuses the context's persistent websocket when open,
+// dialing on first use or reconnecting once if an idle socket dropped before
+// the request was sent. Ambiguous write failures are returned without replaying
+// the code; runJupyterCode disconnects so the next call dials a fresh socket.
+func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (chan *execute.ExecutionResult, error) {
+	reused := kernel.client.IsConnected()
+	if !reused {
+		if err := kernel.client.ConnectToKernel(kernel.kernelID); err != nil {
+			return nil, err
+		}
+	}
+
+	results := make(chan *execute.ExecutionResult, 10)
+	err := kernel.client.ExecuteCodeStream(kernel.kernelID, code, results)
+	if err == nil {
+		return results, nil
+	}
+	if !reused || !errors.Is(err, execute.ErrNotConnected) {
+		return nil, err
+	}
+
+	kernel.client.DisconnectFromKernel()
+	if err := kernel.client.ConnectToKernel(kernel.kernelID); err != nil {
+		return nil, err
+	}
+	results = make(chan *execute.ExecutionResult, 10)
+	if err := kernel.client.ExecuteCodeStream(kernel.kernelID, code, results); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.ExecutionResult) {
 	if result.ExecutionCount > 0 || len(result.ExecutionData) > 0 {
 		request.Hooks.OnExecuteResult(result.ExecutionData, result.ExecutionCount)
@@ -130,16 +177,6 @@ func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.E
 		request.Hooks.OnExecuteStatus(result.Status)
 	}
 
-	if result.Error != nil {
-		request.Hooks.OnExecuteError(result.Error)
-	}
-
-	// Treat completion as success-only terminal signal. For failed executions,
-	// error should be the terminal event to avoid losing error delivery.
-	if result.ExecutionTime > 0 && result.Error == nil {
-		request.Hooks.OnExecuteComplete(result.ExecutionTime)
-	}
-
 	for _, stream := range result.Stream {
 		switch stream.Name {
 		case execute.StreamStdout:
@@ -147,6 +184,16 @@ func dispatchExecutionResultHooks(request *ExecuteCodeRequest, result *execute.E
 		case execute.StreamStderr:
 			request.Hooks.OnExecuteStderr(stream.Text)
 		}
+	}
+
+	if result.Error != nil {
+		request.Hooks.OnExecuteError(result.Error)
+	}
+
+	// Treat completion as success-only terminal signal, after all output. For failed
+	// executions, error should be the terminal event to avoid losing error delivery.
+	if result.ExecutionTime > 0 && result.Error == nil {
+		request.Hooks.OnExecuteComplete(result.ExecutionTime)
 	}
 }
 
@@ -181,7 +228,7 @@ func (c *Controller) searchKernel(client *jupyter.Client, language Language) (st
 		}
 	}
 	if kernelName == "" {
-		return "", errors.New("no kernel specs found")
+		return "", fmt.Errorf("%w: no kernel spec for %q", ErrUnsupportedLanguage, language)
 	}
 
 	return kernelName, nil
