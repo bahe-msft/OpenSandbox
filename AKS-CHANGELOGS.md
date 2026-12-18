@@ -21,6 +21,11 @@ This file tracks AKS-specific changes carried by the `aks-dev` branch relative t
 
 ## Unreleased
 
+## aksdev/20261218
+
+- [#43](https://github.com/bahe-msft/OpenSandbox/pull/43) — Updated Go dependencies and runtime OS packages in the AKS images and moved the Azure image-committer to Debian 13 distroless.
+- [#42](https://github.com/bahe-msft/OpenSandbox/pull/42) — Synced OpenSandbox 1.3.1 into `aks-dev`.
+- [#40](https://github.com/bahe-msft/OpenSandbox/pull/40) — Updated the AKS image publishing toolchain to Go 1.27.5.
 - [`3dca2fe`](https://github.com/opensandbox-group/OpenSandbox/commit/3dca2fe0c633ac80c7accef66b5e17e6e3970c0e) — Synced `upstream/main`, adapted rotating credential providers to transactional vault snapshots, and moved AKS activity and ACR documentation to the new upstream pages.
 - Aligned AKS egress image publishing with upstream's pinned HTTP/2 dependencies and bundled `egress-trace` tool.
 
