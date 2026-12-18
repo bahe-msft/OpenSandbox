@@ -1,0 +1,13 @@
+#!/usr/local/bin/python3
+# Copyright 2026 The OpenSandbox Authors
+# SPDX-License-Identifier: Apache-2.0
+
+from contextlib import nullcontext
+
+from mitmproxy.tools.main import mitmdump
+from mitmproxy.utils import asyncio_utils
+
+if __name__ == "__main__":
+    # Keep ServerConnect behind the transport registration in server_event.
+    asyncio_utils.set_eager_task_factory = nullcontext
+    raise SystemExit(mitmdump())

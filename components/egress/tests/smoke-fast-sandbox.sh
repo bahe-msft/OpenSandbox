@@ -630,9 +630,10 @@ info "Test 11: MITM data plane — shared mitmdump + per-subject DNAT + subject-
 if ! command -v mitmdump >/dev/null 2>&1 || ! id mitmproxy >/dev/null 2>&1; then
   info "SKIP MITM phase: mitmdump and/or the 'mitmproxy' user are not installed."
   info "  Install to match the egress image (CI does this in .github/workflows/egress-test.yml):"
-  info "    apt-get install -y python3-venv"
+  info "    apt-get install -y python3.12-venv"
   info "    useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy"
-  info "    python3 -m venv /opt/mitmproxy && /opt/mitmproxy/bin/pip install 'mitmproxy==11.0.2'"
+  info "    python3.12 -m venv /opt/mitmproxy && /opt/mitmproxy/bin/pip install -r requirements-mitmproxy.txt"
+  info "    sed '1c\#!/opt/mitmproxy/bin/python' scripts/mitmdump > /opt/mitmproxy/bin/mitmdump"
   info "    ln -s /opt/mitmproxy/bin/mitmdump /usr/local/bin/mitmdump"
   info "  then re-run ./tests/smoke-fast-sandbox.sh (Test 11 runs last)."
 else

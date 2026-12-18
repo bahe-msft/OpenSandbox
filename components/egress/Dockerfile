@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.26.11-bookworm AS builder
+FROM docker.io/library/golang:1.26.12-bookworm AS builder
 
 WORKDIR /workspace
 
@@ -90,7 +90,7 @@ RUN go build ${GOFLAGS} -trimpath -buildvcs=false \
     -ldflags "-s -w -buildid= -B none" \
     -o /out/egress-trace ./tools/egress-trace
 
-FROM debian:bookworm-slim
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # Optional Debian mirror host for restricted build networks (e.g.
 # mirrors.aliyun.com); empty keeps the default deb.debian.org sources.
@@ -129,8 +129,10 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         procps \
         strace \
         lsof \
-        python3 \
-        python3-pip \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
+        bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+        libc-bin libc6 libdbus-1-3 libpam-modules libpam-modules-bin libpam-runtime libpam0g \
+        libzstd1 login passwd zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 # Python mitmproxy (transparent mode): mitmdump runs as user mitmproxy; iptables skips this uid.
@@ -138,12 +140,15 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 # Optional PyPI index for restricted build networks (e.g.
 # https://mirrors.aliyun.com/pypi/simple/); empty keeps the default index.
 ARG PIP_INDEX_URL=
+COPY components/egress/scripts/mitmdump /tmp/mitmdump
 COPY components/egress/requirements-mitmproxy.txt /tmp/requirements-mitmproxy.txt
 RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
     && mkdir -p /var/lib/mitmproxy/.mitmproxy \
     && chown -R mitmproxy:mitmproxy /var/lib/mitmproxy \
-    && PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-packages \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" python3 -m pip install --no-cache-dir pip==26.3.1 \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir \
         -r /tmp/requirements-mitmproxy.txt \
+    && install -m 0755 /tmp/mitmdump /usr/local/bin/mitmdump \
     && (command -v mitmdump && mitmdump --version) \
     && mkdir -p /var/egress/mitmscripts \
     && install -d -o root -g root -m 0755 /usr/libexec/opensandbox/credential-providers
@@ -185,7 +190,7 @@ COPY components/egress/mitmscripts /var/egress/mitmscripts
 RUN chmod -R a+rX /var/egress/mitmscripts \
     && PYTHONPATH=/var/egress/mitmscripts python3 -c \
         'import sys; from credential_bound_h2 import PINS, dependency_versions_supported; \
-         raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: interpreter={sys.implementation.name}, sys.version={sys.version!r}; required CPython 3.10/3.11 and packages={PINS}")'
+         raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: interpreter={sys.implementation.name}, sys.version={sys.version!r}; required CPython 3.12 and packages={PINS}")'
 
 # Supervisor wraps the egress binary: restarts on crash with backoff and
 # forwards SIGTERM gracefully. The cleanup hook runs only as pre-start; the

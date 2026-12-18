@@ -36,12 +36,14 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: components/egress/requirements-mitmproxy.txt
 
       - name: Install mitmproxy
-        run: pip install -r components/egress/requirements-mitmproxy.txt
+        run: |
+          python -m pip install -r components/egress/requirements-mitmproxy.txt
+          sed "1c\#!$(command -v python)" components/egress/scripts/mitmdump > "$(command -v mitmdump)"
 
       - name: Check gofmt
         working-directory: components/egress
@@ -257,10 +259,9 @@ jobs:
             components/egress/tests/fixtures/h2_retry_client.go
 
       - name: Set up Python for H2 runtime coverage
-        # Unit discovery above covers 3.10; exercise real runtime on 3.11 too.
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: components/egress/requirements-mitmproxy.txt
 
@@ -269,6 +270,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/h2-runtime-venv"
           "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m pip install \
             -r components/egress/requirements-mitmproxy.txt
+          sed "1c\#!$RUNNER_TEMP/h2-runtime-venv/bin/python" components/egress/scripts/mitmdump \
+            > "$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump"
 
       - name: Run pinned H2 lifecycle and watchdog regressions
         run: |
@@ -349,7 +352,7 @@ jobs:
       - name: Set up unsupported Python for fail-closed checks
         uses: actions/setup-python@v6
         with:
-          python-version: '3.12'
+          python-version: '3.13'
           cache: pip
           cache-dependency-path: components/egress/requirements-mitmproxy.txt
 
@@ -359,7 +362,7 @@ jobs:
           "$RUNNER_TEMP/h2-unsupported-venv/bin/python" -m pip install \
             -r components/egress/requirements-mitmproxy.txt
 
-      - name: Verify Python 3.12 rejection and admission cleanup
+      - name: Verify Python 3.13 rejection and admission cleanup
         # Negative compatibility checks only, not positive H2 runtime coverage.
         working-directory: components/egress/tests
         run: |
@@ -445,10 +448,12 @@ jobs:
 
       - name: Install mitmproxy (MITM smoke phase, mirrors the egress image)
         run: |
-          sudo apt-get install -y python3-venv
+          sudo apt-get install -y python3.12-venv
           sudo useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy
-          sudo python3 -m venv /opt/mitmproxy
+          sudo python3.12 -m venv /opt/mitmproxy
           sudo /opt/mitmproxy/bin/pip install --no-cache-dir -r components/egress/requirements-mitmproxy.txt
+          sed '1c\#!/opt/mitmproxy/bin/python' components/egress/scripts/mitmdump \
+            | sudo tee /opt/mitmproxy/bin/mitmdump >/dev/null
           sudo ln -sf /opt/mitmproxy/bin/mitmdump /usr/local/bin/mitmdump
 
       - name: Run fast-sandbox profile smoke test (dns+nft+mitm)
