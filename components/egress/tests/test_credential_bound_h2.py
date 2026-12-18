@@ -127,7 +127,6 @@ class Harness:
             keep_host_header=False,
             body_size_limit=body_limit,
             stream_large_bodies=None,
-            store_streamed_bodies=False,
             normalize_outbound_headers=True,
             connection_strategy="lazy",
             http2=True,
@@ -367,7 +366,7 @@ class Harness:
 
 @unittest.skipUnless(
     dependency_versions_supported(),
-    "requires the pinned CPython 3.12 H2 runtime",
+    "requires mitmproxy 11.0.2 / h2 4.1.0 / hyperframe 6.0.1",
 )
 class SocketFreeManualPeerStressTests(unittest.TestCase):
     def test_instance_identity_is_raw_exact_and_one_shot(self):

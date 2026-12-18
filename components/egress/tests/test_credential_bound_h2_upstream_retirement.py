@@ -94,7 +94,7 @@ def _open_two_h1_streams(mode: str):
     return h, conn1, conn3
 
 
-@unittest.skipUnless(dependency_versions_supported(), "requires the pinned CPython 3.12 H2 runtime")
+@unittest.skipUnless(dependency_versions_supported(), "requires mitmproxy 11.0.2 / h2 4.1.0 / hyperframe 6.0.1")
 class H2UpstreamRetirementHarnessTests(unittest.TestCase):
     def test_established_upstream_disconnect_retires_with_502_and_goaway(self):
         for mode in ("bound", "stock"):
@@ -443,9 +443,9 @@ def _h2_request(proxy_port: int, target_port: int, *, method="GET", path="/probe
                     pass
 
 
-@unittest.skipUnless(MITMDUMP, "mitmdump is not installed")
+@unittest.skipUnless(MITMDUMP, "mitmdump is not installed (pip install mitmproxy==11.0.2)")
 class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
-    """End-to-end regressions against pinned mitmdump + mitmscripts/system.py."""
+    """End-to-end regressions against real mitmdump 11.0.2 + mitmscripts/system.py."""
 
     @classmethod
     def setUpClass(cls):

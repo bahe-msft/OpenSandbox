@@ -1,7 +1,7 @@
 # Copyright 2026 The OpenSandbox Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned mitmproxy instance adapter for live H2 admission.
+"""Fixed mitmproxy 11.0.2 instance adapter for live H2 admission.
 
 Only requestheaders acquires a registry handle. This layer observes the raw
 client identity and retains admitted handles until local protocol obligations
@@ -24,18 +24,18 @@ import h2.events
 import h2.exceptions
 import h2.stream
 from hyperframe.frame import GoAwayFrame
-from mitmproxy import http, version
+from mitmproxy import http
 from mitmproxy.connection import ConnectionState
 from mitmproxy.net.http import status_codes
 from mitmproxy.proxy import commands, events
 from mitmproxy.proxy.layers import http as layers
 from mitmproxy.proxy.layers.http._http_h2 import BufferedH2Connection
-from mitmproxy.proxy.layers.http._base import HttpEvent, ReceiveHttp, format_error
+from mitmproxy.proxy.layers.http._base import HttpEvent, ReceiveHttp
 from mitmproxy.proxy.layers.http._http1 import Http1Client
 from mitmproxy.proxy.layers.http._http2 import Http2Client, Http2Server
 from mitmproxy.proxy.layers.tls import ServerTLSLayer
 
-PINS = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0", "tornado": "6.6.1"}
+PINS = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
 _POLL_SECONDS = 0.1
 
 
@@ -48,7 +48,10 @@ class H2OwnershipError(ValueError):
 
 
 def dependency_versions_supported() -> bool:
-    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+    # mitmproxy enables eager tasks on Python >= 3.12. Its ServerConnect hook
+    # then runs before transports[connection] is registered, outside this
+    # adapter's proven ownership ordering. Reject before installing the layer.
+    if sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 10), (3, 11)):
         return False
     try:
         return all(
@@ -141,25 +144,6 @@ class _UpstreamRetirementH2Server(Http2Server):
         self._upstream_retirement_bound: int | None = None
         self._retired_refused_streams: set[int] = set()
         self._minimum_serialized_goaway_bound: int | None = None
-
-    def _handle_event(self, event):
-        if isinstance(event, layers.ResponseProtocolError) and event.code is layers.ErrorCode.CANCEL:
-            stream = self.h2_conn.streams.get(event.stream_id)
-            if stream is not None and self.is_open_for_us(event.stream_id) and not stream.state_machine.headers_sent:
-                # Preserve the 499 response on an unstarted stream. Once headers
-                # are sent, mitmproxy still owns the cancellation reset.
-                code = status_codes.CLIENT_CLOSED_REQUEST
-                self.h2_conn.send_headers(event.stream_id, [
-                    (b":status", str(code).encode()),
-                    (b"server", version.MITMPROXY.encode()),
-                    (b"content-type", b"text/html"),
-                ])
-                self.h2_conn.send_data(event.stream_id, format_error(code, event.message), end_stream=True)
-                data = self.h2_conn.data_to_send()
-                if data:
-                    yield commands.SendData(self.conn, data)
-                return
-        yield from super()._handle_event(event)
 
     def _begin_upstream_retirement(self) -> None:
         if self._upstream_retirement_bound is None:
@@ -477,7 +461,7 @@ class BoundH2Server(_UpstreamRetirementH2Server):
         if isinstance(event, HttpEvent) and event.stream_id in self._refused:
             if (
                 not isinstance(event, layers.ResponseProtocolError)
-                or event.code != layers.ErrorCode.KILL
+                or event.code != status_codes.NO_RESPONSE
                 or event.stream_id in self.h2_conn.stream_trailers
             ):
                 # check_invalid/check_body_size may produce 400/413 after the
@@ -497,7 +481,7 @@ class BoundH2Server(_UpstreamRetirementH2Server):
             return
         upstream_failed = (
             isinstance(event, layers.ResponseProtocolError)
-            and event.code.http_status_code() == status_codes.BAD_GATEWAY
+            and event.code == status_codes.BAD_GATEWAY
             and self._upstream_connection_failed(event.stream_id)
         )
         yield from super()._handle_event(event)
@@ -936,7 +920,7 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
             return
         upstream_failed = (
             isinstance(event, layers.ResponseProtocolError)
-            and event.code.http_status_code() == status_codes.BAD_GATEWAY
+            and event.code == status_codes.BAD_GATEWAY
             and self._upstream_connection_failed(event.stream_id)
         )
         yield from super()._handle_event(event)

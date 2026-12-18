@@ -48,7 +48,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 MITMSCRIPTS = HERE.parent / "mitmscripts"
 OBSERVER = HERE / "fixtures/h2_production_observer.py"
-PINS = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0", "tornado": "6.6.1"}
+PINS = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
 BOUND = "bound.example.com"
 SECRET_ONE = "runtime-live-secret-one"
 SECRET_TWO = "runtime-rotated-secret-two"
@@ -1362,13 +1362,13 @@ def fingerprint():
 
 
 def preflight(metadata):
-    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
-        raise Blocked("H2 adapter requires CPython 3.12")
+    if sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 10), (3, 11)):
+        raise Blocked("H2 adapter requires CPython 3.10 or 3.11; eager-task runtimes are unsupported")
     executable = Path(sys.executable).parent / "mitmdump"
     if not executable.is_file():
         raise Blocked("mitmdump must exist beside this pinned venv Python; no install attempted")
     if metadata["dependencies"] != PINS:
-        raise Blocked("pinned mitmproxy/h2/hyperframe/tornado dependencies do not match")
+        raise Blocked("pinned mitmproxy/h2/hyperframe dependencies do not match")
     if not hasattr(socket, "AF_UNIX"):
         raise Blocked("authenticated AF_UNIX revision IPC is unavailable")
     constants = (REPO / "components/egress/pkg/constants/configuration.go").read_text()

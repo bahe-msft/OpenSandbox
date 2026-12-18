@@ -1038,7 +1038,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         from credential_bound_h2 import BoundH2Server, dependency_versions_supported
 
         if not unsupported and not dependency_versions_supported():
-            self.skipTest("supported CPython 3.12 pinned runtime assembly only")
+            self.skipTest("supported CPython 3.10/3.11 pinned runtime assembly only")
         spec = importlib.util.spec_from_file_location(
             "h2_lifecycle_system", MITMSCRIPTS / "system.py"
         )
@@ -1183,7 +1183,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             deregistered.append(True)
 
         if unsupported:
-            version_patch = mock.patch("credential_bound_h2.sys.version_info", (3, 13, 0))
+            version_patch = mock.patch("credential_bound_h2.sys.version_info", (3, 12, 0))
             version_patch.start()
             self.addCleanup(version_patch.stop)
         lifecycle = scheduler.loop.create_task(registered_client())
