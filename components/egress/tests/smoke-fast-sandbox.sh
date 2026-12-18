@@ -633,7 +633,7 @@ if ! command -v mitmdump >/dev/null 2>&1 || ! id mitmproxy >/dev/null 2>&1; then
   info "    apt-get install -y python3.12-venv"
   info "    useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy"
   info "    python3.12 -m venv /opt/mitmproxy && /opt/mitmproxy/bin/pip install -r requirements-mitmproxy.txt"
-  info "    sed '1c\#!/opt/mitmproxy/bin/python' scripts/mitmdump > /opt/mitmproxy/bin/mitmdump"
+  info "    install -m 0755 scripts/mitmdump /opt/mitmproxy/bin/mitmdump"
   info "    ln -s /opt/mitmproxy/bin/mitmdump /usr/local/bin/mitmdump"
   info "  then re-run ./tests/smoke-fast-sandbox.sh (Test 11 runs last)."
 else
