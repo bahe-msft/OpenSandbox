@@ -74,9 +74,9 @@ class DockerfileH2DependencyTests(unittest.TestCase):
                 self.assertFalse(any("==" in word for word in words))
         setups = re.findall(r"uses: actions/setup-python@[^\n]+\n(.*?)(?=\n      - name:)",
                             workflow, re.DOTALL)
-        self.assertEqual(len(setups), 3)
+        self.assertEqual(len(setups), 2)
         self.assertEqual([re.search(r"python-version: '([^']+)'", setup).group(1)
-                          for setup in setups], ["3.10", "3.11", "3.12"])
+                          for setup in setups], ["3.12", "3.13"])
         for setup in setups:
             self.assertIn("cache: pip", setup)
             self.assertIn("cache-dependency-path: components/egress/requirements-mitmproxy.txt", setup)
@@ -90,7 +90,7 @@ class DockerfileH2DependencyTests(unittest.TestCase):
         for supported in (True, False):
             with self.subTest(supported=supported):
                 check = Mock(return_value=supported)
-                pins = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
+                pins = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0", "tornado": "6.6.1"}
                 module = SimpleNamespace(PINS=pins, dependency_versions_supported=check)
                 with (
                     patch.dict(sys.modules, {"credential_bound_h2": module}),
@@ -105,7 +105,7 @@ class DockerfileH2DependencyTests(unittest.TestCase):
                     self.assertIn("unsupported H2 runtime", diagnostic)
                     self.assertIn(f"interpreter={sys.implementation.name}", diagnostic)
                     self.assertIn(f"sys.version={sys.version!r}", diagnostic)
-                    self.assertIn(f"required CPython 3.10/3.11 and packages={pins}", diagnostic)
+                    self.assertIn(f"required CPython 3.12 and packages={pins}", diagnostic)
 
     def test_missing_adapter_fails_build_check(self):
         with (

@@ -386,8 +386,9 @@ RUN if [ "${PREWARM_DEPS}" = "1" ]; then \
         fi \
         && if [ -f /workspace/components/egress/requirements-mitmproxy.txt ]; then \
             echo "==> uv pip install: components/egress mitmproxy"; \
-            uv venv --python 3.11 /opt/venvs/egress-mitmproxy \
-            && uv pip install --python /opt/venvs/egress-mitmproxy/bin/python -r /workspace/components/egress/requirements-mitmproxy.txt; \
+            uv venv --python 3.12 /opt/venvs/egress-mitmproxy \
+            && uv pip install --python /opt/venvs/egress-mitmproxy/bin/python -r /workspace/components/egress/requirements-mitmproxy.txt \
+            && install -m 0755 /workspace/components/egress/scripts/mitmdump /opt/venvs/egress-mitmproxy/bin/mitmdump; \
         fi; \
     fi
 
