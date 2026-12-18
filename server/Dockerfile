@@ -59,6 +59,9 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
             /etc/apt/sources.list.d/debian.sources; \
     fi \
     && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
+        apt ca-certificates libapt-pkg7.0 libc-bin libc6 liblzma5 libssl3t64 libzstd1 \
+        login.defs openssl openssl-provider-legacy passwd zlib1g \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \

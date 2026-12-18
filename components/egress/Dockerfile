@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.26.11-bookworm AS builder
+FROM docker.io/library/golang:1.26.12-bookworm AS builder
 
 WORKDIR /workspace
 
@@ -131,6 +131,10 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         lsof \
         python3 \
         python3-pip \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
+        bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+        libc-bin libc6 libdbus-1-3 libpam-modules libpam-modules-bin libpam-runtime libpam0g \
+        libzstd1 login passwd zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 # Python mitmproxy (transparent mode): mitmdump runs as user mitmproxy; iptables skips this uid.

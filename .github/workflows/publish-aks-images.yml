@@ -283,6 +283,7 @@ jobs:
               cp builddir/bwrap /build/bwrap/bwrap
 
           FROM alpine:latest
+          RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
           ARG TARGETARCH
           COPY --from=bwrap-builder /build/bwrap/bwrap /usr/local/bin/bwrap
           COPY .build/aks/execd/linux_${TARGETARCH}/execd .
@@ -297,6 +298,7 @@ jobs:
               CONTEXT="."
               cat > "$DOCKERFILE" <<'EOF'
           FROM alpine:latest
+          RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
           ARG TARGETARCH
           COPY .build/aks/ingress/linux_${TARGETARCH}/ingress .
           ENTRYPOINT ["./ingress"]
@@ -331,6 +333,10 @@ jobs:
                   lsof \
                   python3 \
                   python3-pip \
+              && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
+                  bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+                  libc-bin libc6 libdbus-1-3 libpam-modules libpam-modules-bin libpam-runtime libpam0g \
+                  libzstd1 login passwd zlib1g \
               && rm -rf /var/lib/apt/lists/*
           COPY components/egress/requirements-mitmproxy.txt /tmp/requirements-mitmproxy.txt
           RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
@@ -375,6 +381,7 @@ jobs:
               CONTEXT="."
               cat > "$DOCKERFILE" <<'EOF'
           FROM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+          RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
           ARG TARGETARCH
           ARG USERID=65532
           WORKDIR /workspace
@@ -416,7 +423,7 @@ jobs:
               DOCKERFILE="${RUNNER_TEMP}/Dockerfile.image-committer-azure-aks"
               CONTEXT="."
               cat > "$DOCKERFILE" <<'EOF'
-          FROM gcr.io/distroless/static-debian12:nonroot
+          FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
           ARG TARGETARCH
           COPY .build/aks/image-committer-azure/linux_${TARGETARCH}/image-committer /usr/local/bin/image-committer
           ENTRYPOINT ["/usr/local/bin/image-committer"]
