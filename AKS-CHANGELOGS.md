@@ -21,6 +21,10 @@ This file tracks AKS-specific changes carried by the `aks-dev` branch relative t
 
 ## Unreleased
 
+## aksdev/20261219
+
+- [#44](https://github.com/bahe-msft/OpenSandbox/pull/44) — Updated egress to Python 3.12 and mitmproxy 12.3.2 while preserving HTTP/2 cancellation behavior, and refreshed the server’s Python base and packaging tools.
+
 ## aksdev/20261218
 
 - [#43](https://github.com/bahe-msft/OpenSandbox/pull/43) — Updated Go dependencies and runtime OS packages in the AKS images and moved the Azure image-committer to Debian 13 distroless.
