@@ -308,7 +308,7 @@ jobs:
               DOCKERFILE="${RUNNER_TEMP}/Dockerfile.egress-aks"
               CONTEXT="."
               cat > "$DOCKERFILE" <<'EOF'
-          FROM debian:bookworm-slim
+          FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
           ARG TARGETARCH
           RUN apt-get update \
               && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -331,19 +331,20 @@ jobs:
                   procps \
                   strace \
                   lsof \
-                  python3 \
-                  python3-pip \
               && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
                   bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
                   libc-bin libc6 libdbus-1-3 libpam-modules libpam-modules-bin libpam-runtime libpam0g \
                   libzstd1 login passwd zlib1g \
               && rm -rf /var/lib/apt/lists/*
+          COPY components/egress/scripts/mitmdump /tmp/mitmdump
           COPY components/egress/requirements-mitmproxy.txt /tmp/requirements-mitmproxy.txt
           RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
               && mkdir -p /var/lib/mitmproxy/.mitmproxy \
               && chown -R mitmproxy:mitmproxy /var/lib/mitmproxy \
-              && pip3 install --no-cache-dir --break-system-packages \
+              && python3 -m pip install --no-cache-dir pip==26.3.1 \
+              && python3 -m pip install --no-cache-dir \
                   -r /tmp/requirements-mitmproxy.txt \
+              && install -m 0755 /tmp/mitmdump /usr/local/bin/mitmdump \
               && (command -v mitmdump && mitmdump --version) \
               && mkdir -p /var/egress/mitmscripts \
               && install -d -o root -g root -m 0755 /usr/libexec/opensandbox/credential-providers
@@ -367,7 +368,7 @@ jobs:
           RUN chmod -R a+rX /var/egress/mitmscripts \
               && PYTHONPATH=/var/egress/mitmscripts python3 -c \
                   'import sys; from credential_bound_h2 import PINS, dependency_versions_supported; \
-                   raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: interpreter={sys.implementation.name}, sys.version={sys.version!r}; required CPython 3.10/3.11 and packages={PINS}")'
+                   raise SystemExit(0 if dependency_versions_supported() else f"unsupported H2 runtime: interpreter={sys.implementation.name}, sys.version={sys.version!r}; required CPython 3.12 and packages={PINS}")'
           ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
                       "--pre-start=/opt/opensandbox-egress/cleanup.sh", \
                       "--name=egress", \

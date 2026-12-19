@@ -427,7 +427,7 @@ class SystemH2Hooks(unittest.TestCase):
         data = SimpleNamespace(layer=None, context=SimpleNamespace(
             client=self.client, server=SimpleNamespace(via=None),
             options=SimpleNamespace(connection_strategy="lazy")))
-        with patch("credential_bound_h2.sys.version_info", (3, 12, 0)):
+        with patch("credential_bound_h2.sys.version_info", (3, 13, 0)):
             system.next_layer(data)
         self.assertEqual(self.runtime.closed, [self.client])
         self.assertIsNone(data.layer)

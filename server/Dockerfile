@@ -14,7 +14,9 @@
 
 ARG APT_MIRROR=
 
-FROM python:3.10-slim AS builder
+FROM python:3.10.22-slim-trixie@sha256:6ff506466f8b1e981719b468cc0023b8ef000b983cdec0eafe119d01f379e31d AS base
+
+FROM base AS builder
 ARG APT_MIRROR
 
 # Optional: inject the release version when .git is unavailable so hatch-vcs
@@ -51,7 +53,7 @@ COPY LICENSE README.md ./
 # Install the project itself into the venv (deps already synced)
 RUN uv pip install --no-deps --editable .
 
-FROM python:3.10-slim AS runtime
+FROM base AS runtime
 ARG APT_MIRROR
 
 RUN if [ -n "${APT_MIRROR}" ]; then \
@@ -69,6 +71,9 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         iproute2 \
         strace \
     && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip --disable-pip-version-check install --no-cache-dir --no-deps --upgrade \
+        pip==26.3.1 setuptools==84.2.1
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
